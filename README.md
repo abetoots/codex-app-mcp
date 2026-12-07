@@ -86,6 +86,13 @@ settles, the server unsubscribes from it, and app-server stops the thread and
 its MCP servers after about 60 s idle. The next `codex-reply` resumes it from
 its saved history, so a reply after a pause starts those MCP servers again.
 
+**`timeout-seconds` counts from when the turn is sent.** A turn app-server
+hasn't even acknowledged by then comes back as `interrupted` with an empty
+`turnId`. If the acknowledgement arrives later, the server interrupts that turn
+at once, and later replies on the same thread wait until it has ended (or
+app-server has exited). If app-server stops answering on stdout, or stops
+reading its stdin, the server stops it and the next call starts a fresh one.
+
 ### Thread bindings
 
 `codex` asks the grant checker (`AI_GRANT_CHECK`, default

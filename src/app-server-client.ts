@@ -66,12 +66,19 @@ interface IncomingMessage {
 }
 
 const DEFAULT_ARGS = ["app-server", "--stdio"];
+// how long a child we lost contact with may take to report its own exit
+const LOST_CHILD_GRACE_MS = 200;
 
 export class AppServerClient {
   private readonly child: ChildProcessWithoutNullStreams;
   private nextId = 1;
   private buffer = "";
   private exited = false;
+  // why the child went down, so an onExit() registered afterwards still hears of it
+  private downError?: AppServerExited;
+  // set the moment we lose contact with the child: nothing more is written to it, and every
+  // call, a new one included, waits out the grace below for the child's real exit status
+  private lost = false;
 
   private readonly pending = new Map<number, PendingRequest>();
   private readonly notificationHandlers = new Map<string, Set<NotificationHandler>>();
@@ -101,13 +108,18 @@ export class AppServerClient {
     });
     this.child.on("exit", (code, signal) => this.onChildDown(new AppServerExited(code, signal)));
     this.child.on("error", () => this.onChildDown(new AppServerExited(null, null)));
-    // a child that stops reading (e.g. it is exiting) fails our next write with EPIPE here;
-    // unhandled, that 'error' event would exit node (issue #2). a child we can't write to is
-    // useless, so stop it rather than leave it running once the next call spawns another
-    this.child.stdin.on("error", () => {
-      this.onChildDown(new AppServerExited(null, null));
-      this.child.kill();
-    });
+    // a failed write to stdin (EPIPE; unhandled, that 'error' event would exit node, issue #2) or
+    // a closed stdout (upstream #66141's class) means the child can no longer talk to us. a child
+    // that was exiting anyway reports its real code through 'exit' within the grace; one still
+    // running gets SIGTERM, then SIGKILL. it counts as down only on its 'exit', so a respawn
+    // never overlaps it
+    const lose = (): void => {
+      if (this.exited || this.lost) return;
+      this.lost = true;
+      setTimeout(() => this.stop(), LOST_CHILD_GRACE_MS).unref();
+    };
+    this.child.stdin.on("error", lose);
+    this.child.stdout.on("close", lose);
   }
 
   // sends `initialize`, awaits its result, then sends `initialized`. requests
@@ -118,6 +130,8 @@ export class AppServerClient {
         clientInfo: { name: "codex-app-mcp", title: "codex-app-mcp", version: "0.1.0" },
         capabilities: {},
       });
+      // answered, but our own writes already fail: `initialized` could never reach it
+      if (this.lost) throw new AppServerExited(null, null);
       this.notify(CLIENT_NOTIFICATIONS.initialized);
       this.initialized = true;
       const queued = this.queuedBeforeInit;
@@ -145,7 +159,9 @@ export class AppServerClient {
   // `onSettled`, not in a `.then()` on the returned promise. not called on an error response --
   // use .catch()/await+try for that, exactly as before.
   request<T = unknown>(method: string, params?: unknown, onSettled?: (result: T) => void): Promise<T> {
-    if (!this.initialized) {
+    // a child that is already down rejects at once: queued, the call would wait for an
+    // initialize() that can no longer succeed
+    if (!this.initialized && !this.exited) {
       return new Promise<T>((resolve, reject) => {
         this.queuedBeforeInit.push((failure) => {
           if (failure) {
@@ -182,15 +198,35 @@ export class AppServerClient {
     this.serverRequestHandler = handler;
   }
 
-  // subscribes to child exit/error; returns an unsubscribe fn
+  // subscribes to child exit/error, and is told at once (on a microtask) if it has already
+  // happened; returns an unsubscribe fn
   onExit(handler: ExitHandler): () => void {
+    const down = this.downError;
+    if (down !== undefined) {
+      let live = true;
+      queueMicrotask(() => {
+        if (live) handler(down);
+      });
+      return () => {
+        live = false;
+      };
+    }
     this.exitHandlers.add(handler);
     return () => this.exitHandlers.delete(handler);
   }
 
-  // kills the child process; for callers (tests, shutdown) that need to clean up
+  // stops the child: SIGTERM, then SIGKILL if it is still there after a grace. onExit() reports
+  // when it is actually gone
   close(): void {
+    this.stop();
+  }
+
+  private stop(): void {
+    if (this.exited) return;
     this.child.kill();
+    setTimeout(() => {
+      if (!this.exited) this.child.kill("SIGKILL");
+    }, LOST_CHILD_GRACE_MS).unref();
   }
 
   private sendRequest<T>(method: string, params?: unknown, onSettled?: (result: T) => void): Promise<T> {
@@ -207,7 +243,7 @@ export class AppServerClient {
   }
 
   private write(message: Record<string, unknown>): void {
-    if (this.exited) return;
+    if (this.exited || this.lost) return;
     this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   }
 
@@ -296,8 +332,13 @@ export class AppServerClient {
   private onChildDown(err: AppServerExited): void {
     if (this.exited) return;
     this.exited = true;
+    this.downError = err;
     for (const pending of this.pending.values()) pending.reject(err);
     this.pending.clear();
+    // calls queued for a handshake that will now never happen
+    const queued = this.queuedBeforeInit;
+    this.queuedBeforeInit = [];
+    for (const flush of queued) flush(err);
     for (const handler of this.exitHandlers) handler(err);
   }
 }

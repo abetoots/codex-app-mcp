@@ -477,8 +477,16 @@ const scenarios = {
   // holds its turn open for half a second; one starting with "hold" holds it until the file
   // $FAKE_LOG.release exists; one starting with "fail" ends with status "failed". the first $FAKE_RESUME_FAILS thread/resume requests get an error; thread/read reports model $FAKE_READ_MODEL (default m1) for a thread
   // it has loaded, and null for one it hasn't, as upstream can; $FAKE_RESUME_EXIT exits on a resume;
-  // model/list waits while the file $FAKE_LOG.hold-list exists.
+  // model/list waits while the file $FAKE_LOG.hold-list exists; a prompt starting with "noack"
+  // gets no turn/start reply until the file $FAKE_LOG.ack exists; one starting with "noack-run"
+  // then also keeps running until a turn/interrupt arrives, and ends 200 ms later; one starting with
+  // "noack-done" ends (turn/completed) just before its late reply.
   async "binding-log"() {
+    const nextLogged = async () => {
+      const msg = await nextMessage();
+      appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: msg.method, params: msg.params, seq: msg._seq })}\n`);
+      return msg;
+    };
     let resumeFailures = Number(process.env.FAKE_RESUME_FAILS ?? 0);
     const loaded = new Set();
     appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: "test/env", hasTicket: "AI_DELEGATION_TICKET" in process.env })}\n`);
@@ -487,9 +495,10 @@ const scenarios = {
     await expect("initialized");
     let threads = 0;
     let turns = 0;
+    // requests read while a "noack-run" turn waits for its interrupt, handled once it ends
+    const backlog = [];
     for (;;) {
-      const msg = await nextMessage();
-      appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: msg.method, params: msg.params })}\n`);
+      const msg = backlog.shift() ?? (await nextLogged());
       if (msg.method === "thread/start") {
         threads += 1;
         loaded.add(`t${threads}`);
@@ -526,8 +535,24 @@ const scenarios = {
         const threadId = msg.params.threadId;
         const turnId = `u${turns}`;
         const prompt = msg.params.input[0].text;
+        while (prompt.startsWith("noack") && !existsSync(`${process.env.FAKE_LOG}.ack`)) await sleep(20);
+        if (prompt.startsWith("noack-done")) {
+          // the turn ends before its turn/start reply goes out
+          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+          replyResult(msg, { turn: { id: turnId } });
+          continue;
+        }
         replyResult(msg, { turn: { id: turnId } });
         send({ method: "turn/started", params: threadStartedItem(threadId, turnId) });
+        if (prompt.startsWith("noack-run")) {
+          // runs until interrupted, then takes 200 ms to stop, as app-server's interrupt is
+          // only a request: the turn ends when its turn/completed goes out
+          for (let m = await nextLogged(); m.method !== "turn/interrupt"; m = await nextLogged()) backlog.push(m);
+          await sleep(200);
+          appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: "test/turnEnded", params: { turnId }, seq: readCount + 0.5 })}\n`);
+          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted" } } });
+          continue;
+        }
         if (prompt.startsWith("slow")) await sleep(500);
         while (prompt.startsWith("hold") && !existsSync(`${process.env.FAKE_LOG}.release`)) await sleep(20);
         if (prompt.startsWith("fail")) {
@@ -728,6 +753,8 @@ const scenarios = {
 // --- driver --------------------------------------------------------------
 
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
+// counts lines as read, so $FAKE_LOG can show the order requests arrived in (see `seq`)
+let readCount = 0;
 rl.on("line", (line) => {
   if (line.trim() === "") return;
   let message;
@@ -737,12 +764,13 @@ rl.on("line", (line) => {
     process.stderr.write(`[fake-app-server] malformed json line, skipping: ${line}\n`);
     return;
   }
+  message._seq = ++readCount;
   // every scenario gets thread/unsubscribe answered here, so the scripted scenarios never see the
   // release a TurnRunner sends after each settled turn. it is logged to $FAKE_LOG when set;
   // $FAKE_UNSUBSCRIBE=error answers it with a json-rpc error instead.
   if (message.method === "thread/unsubscribe") {
     if (process.env.FAKE_LOG) {
-      appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: message.method, params: message.params })}\n`);
+      appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: message.method, params: message.params, seq: message._seq })}\n`);
     }
     if (process.env.FAKE_UNSUBSCRIBE === "error") replyError(message, { code: -32000, message: "unsubscribe failed" });
     else replyResult(message, { status: "unsubscribed" });

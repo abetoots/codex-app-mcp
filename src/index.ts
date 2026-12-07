@@ -35,7 +35,17 @@ export function createLazyTurnRunner(options: LazyTurnRunnerOptions): TurnRunner
   function spawn(): Promise<Session> {
     const promise = (async (): Promise<Session> => {
       const client = options.createClient();
-      await client.initialize();
+      try {
+        await client.initialize();
+      } catch (err) {
+        // a child that failed to start may still be running: stop it, and hold off any respawn
+        // until it is gone, so two app-servers never overlap
+        await new Promise<void>((resolve) => {
+          client.onExit(() => resolve());
+          client.close();
+        });
+        throw err;
+      }
       const runner = new TurnRunner(client);
       const next: Session = { client, runner };
       client.onExit(() => {

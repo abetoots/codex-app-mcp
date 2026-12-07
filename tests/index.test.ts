@@ -18,6 +18,15 @@ import { createLazyTurnRunner } from "../src/index.js";
 const fakeServerPath = fileURLToPath(new URL("./fake-app-server.mjs", import.meta.url));
 const readOnlySettings: ThreadSettings = { approvalPolicy: "never", sandbox: "read-only", cwd: "/tmp/x" };
 
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const clients: AppServerClient[] = [];
 afterEach(() => {
   for (const client of clients.splice(0)) client.close();
@@ -117,6 +126,33 @@ describe("createLazyTurnRunner", () => {
     } finally {
       process.off("unhandledRejection", record);
     }
+  });
+
+  it("a spawn whose initialize() is refused stops that child, and respawns only once it is gone", async () => {
+    // answers initialize with an error naming its pid, then lingers, ignoring SIGTERM
+    const script = `trap '' TERM; read -r line; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"refused","data":{"pid":'$$'}}}'; while :; do sleep 0.05; done`;
+    let firstAliveAtRespawn: boolean | undefined;
+    let firstPid: number | undefined;
+    let spawnCount = 0;
+    const lazy = createLazyTurnRunner({
+      createClient: () => {
+        spawnCount++;
+        if (spawnCount === 1) {
+          const refusing = new AppServerClient({ command: "/bin/sh", args: ["-c", script] });
+          clients.push(refusing);
+          return refusing;
+        }
+        firstAliveAtRespawn = isAlive(firstPid as number);
+        return makeClient("happy");
+      },
+    });
+
+    const refused = await lazy.startThread(readOnlySettings).catch((err: { data?: { pid: number } }) => err);
+    firstPid = (refused as { data?: { pid: number } }).data?.pid;
+    expect(firstPid).toBeTypeOf("number");
+
+    await expect(lazy.startThread(readOnlySettings)).resolves.toEqual({ threadId: "t1" });
+    expect(firstAliveAtRespawn).toBe(false);
   });
 
   it("passes the stored settings, model included, through to thread/resume, and beforeStart to the turn", async () => {

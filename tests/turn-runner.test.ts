@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppServerClient } from "../src/app-server-client.js";
 import { SERVER_REQUESTS } from "../src/protocol.js";
@@ -863,5 +863,123 @@ describe("thread release", () => {
     await untilUnsubscribed(logFile, threadId);
 
     await expect(runner.runTurn(threadId, "b")).rejects.toMatchObject({ name: "AppServerExited", exitCode: 3 });
+  });
+});
+
+// item 5 of the 2026-12-07 reground: the turn's deadline starts before turn/start is sent, so an
+// app-server that never acknowledges it can't hang the call; and a late acknowledgement must not
+// let the next turn on that thread overlap it (owner decision 2026-12-07: hold that thread).
+describe("an unacknowledged turn/start", () => {
+  type Line = { method: string; params: Record<string, unknown>; seq: number };
+  const newLog = (): string => join(mkdtempSync(join(tmpdir(), "turn-runner-ack-")), "app-server.log");
+  // in arrival order: the fake logs thread/unsubscribe as it reads it, but other requests only
+  // when the scenario gets to them, so the file's own order can differ from the wire's
+  const logged = (logFile: string): Line[] =>
+    existsSync(logFile)
+      ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line).sort((x, y) => x.seq - y.seq)
+      : [];
+  const methods = (logFile: string): string[] =>
+    logged(logFile).map((l) => l.method).filter((m) => m.startsWith("turn/") || m === "thread/unsubscribe");
+
+  it("returns interrupted at its deadline, with no turn id", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const result = await withTimeout(runner.runTurn(threadId, "noack", { timeoutMs: 100 }), 2000, "runTurn");
+
+    expect(result).toMatchObject({ status: "interrupted", turnId: "", text: "" });
+  });
+
+  it("holds the thread until the late acknowledgement, interrupts that turn, then runs the next", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const timedOut = await runner.runTurn(threadId, "noack", { timeoutMs: 100 });
+    expect(timedOut.status).toBe("interrupted");
+    const next = runner.runTurn(threadId, "b");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(methods(logFile)).toEqual(["turn/start"]);
+
+    writeFileSync(`${logFile}.ack`, "");
+    expect((await withTimeout(next, 2000, "next turn")).text).toBe("b");
+
+    expect(methods(logFile).slice(0, 3)).toEqual(["turn/start", "turn/interrupt", "turn/start"]);
+    expect(logged(logFile).find((l) => l.method === "turn/interrupt")?.params).toEqual({ threadId, turnId: "u1" });
+  });
+
+  it("after a late acknowledgement, the next turn waits until the interrupted turn has really ended", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "noack-run", { timeoutMs: 100 });
+    const next = runner.runTurn(threadId, "b");
+
+    writeFileSync(`${logFile}.ack`, "");
+
+    expect((await withTimeout(next, 3000, "next turn")).text).toBe("b");
+    expect(logged(logFile).map((l) => l.method).filter((m) => m.startsWith("turn/") || m === "test/turnEnded")).toEqual([
+      "turn/start",
+      "turn/interrupt",
+      "test/turnEnded",
+      "turn/start",
+    ]);
+  });
+
+  it("a late acknowledgement for a turn that already ended frees the thread at once, with no interrupt", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "noack-done", { timeoutMs: 100 });
+    const next = runner.runTurn(threadId, "b");
+
+    writeFileSync(`${logFile}.ack`, "");
+
+    expect((await withTimeout(next, 2000, "next turn")).text).toBe("b");
+    expect(methods(logFile).filter((m) => m.startsWith("turn/"))).toEqual(["turn/start", "turn/start"]);
+  });
+
+  it("a held thread is freed when the app-server dies before the late turn ends", async () => {
+    const logFile = newLog();
+    const client = tracked("binding-log", { FAKE_LOG: logFile });
+    await client.initialize();
+    const runner = new TurnRunner(client);
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "noack-run", { timeoutMs: 100 });
+    const next = runner.runTurn(threadId, "b");
+    next.catch(() => undefined);
+    writeFileSync(`${logFile}.ack`, "");
+    await vi.waitFor(() => expect(methods(logFile)).toContain("turn/interrupt"), { timeout: 2000 });
+
+    client.close();
+
+    await expect(withTimeout(next, 2000, "next turn")).rejects.toMatchObject({ name: "AppServerExited" });
+  });
+
+  it("a late acknowledgement with nothing queued is interrupted, and the thread then released", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "noack", { timeoutMs: 100 });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(methods(logFile)).toEqual(["turn/start"]);
+
+    writeFileSync(`${logFile}.ack`, "");
+
+    await vi.waitFor(() => expect(methods(logFile)).toEqual(["turn/start", "turn/interrupt", "thread/unsubscribe"]), { timeout: 2000 });
+  });
+
+  it("an acknowledgement in time keeps the old behaviour: the deadline then interrupts the started turn", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const result = await withTimeout(runner.runTurn(threadId, "hold", { timeoutMs: 150 }), 2000, "runTurn");
+
+    expect(result).toMatchObject({ status: "interrupted", turnId: "u1" });
+    // the fake handles one message at a time, so it logs the interrupt only once the held turn ends
+    writeFileSync(`${logFile}.release`, "");
+    await vi.waitFor(() => expect(logged(logFile).find((l) => l.method === "turn/interrupt")?.params).toEqual({ threadId, turnId: "u1" }), { timeout: 2000 });
   });
 });

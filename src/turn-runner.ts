@@ -182,6 +182,10 @@ export class TurnRunner {
   // one queued promise per threadId, so a second runTurn() on the same thread waits for the
   // first to settle; different threads get independent queues and run concurrently.
   private readonly threadLocks = new Map<string, Promise<unknown>>();
+  // a turn/start still awaiting its acknowledgement, per thread. a turn that timed out before
+  // it was acknowledged leaves its entry here, and the thread's queue waits on it, so a late
+  // acknowledgement can't start a turn that overlaps the next one (owner decision 2026-12-07)
+  private readonly pendingStarts = new Map<string, Promise<unknown>>();
   // declinedRequests list for whichever turn is currently active on a given threadId, so the
   // single onServerRequest dispatcher below knows where to record a decline.
   private readonly activeDeclines = new Map<string, string[]>();
@@ -319,18 +323,39 @@ export class TurnRunner {
       () => this.runTurnOnce(threadId, prompt, options),
     );
     // never let a rejection here block the next queued turn; the rejection itself still
-    // propagates to whoever is awaiting the `run` promise this method returns. once settled, the
-    // thread is released unless another turn has queued behind this one.
-    const tail: Promise<unknown> = run.then(
-      () => this.releaseIfIdle(threadId, tail),
-      () => this.releaseIfIdle(threadId, tail),
-    );
+    // propagates to whoever is awaiting the `run` promise this method returns. once settled, and
+    // once any unacknowledged turn/start has settled too, the thread is released unless another
+    // turn has queued behind this one.
+    const settle = (): unknown => {
+      const pending = this.pendingStarts.get(threadId);
+      return pending === undefined ? this.releaseIfIdle(threadId, tail) : pending.then(() => this.releaseIfIdle(threadId, tail));
+    };
+    const tail: Promise<unknown> = run.then(settle, settle);
     this.threadLocks.set(threadId, tail);
     return run;
   }
 
   // unsubscribes threadId when `tail` is still the last thing queued on it. it leaves
   // knownThreadIds in the same tick, so any later ensureThread() or turn resumes it first.
+  // interrupts a turn acknowledged after its call's deadline. resolves once that turn has ended
+  // (its turn/completed) or the app-server is gone: app-server ends a turn only after the
+  // interrupt, and a turn/start sent before then would join the old turn instead of starting one
+  private stopLateTurn(threadId: string, turnId: string): Promise<void> {
+    return new Promise((resolve) => {
+      const disposers = [
+        this.client.on(SERVER_NOTIFICATIONS.turnCompleted, (params) => {
+          if (extractCompletedTurn(params, threadId, turnId)) done();
+        }),
+        this.client.onExit(() => done()),
+      ];
+      function done(): void {
+        for (const dispose of disposers) dispose();
+        resolve();
+      }
+      void this.client.request(CLIENT_REQUESTS.turnInterrupt, { threadId, turnId }).catch(() => undefined);
+    });
+  }
+
   private releaseIfIdle(threadId: string, tail: Promise<unknown>): void {
     if (this.threadLocks.get(threadId) !== tail) return;
     this.threadLocks.delete(threadId);
@@ -441,7 +466,33 @@ export class TurnRunner {
 
       disposers.push(this.client.onExit((err: AppServerExited) => fail(err)));
 
-      this.client
+      // the deadline runs from the send, so an app-server that never acknowledges turn/start
+      // can't hang the call; with no turn id yet, the result has none either
+      timeoutHandle = setTimeout(() => {
+        if (turnId !== undefined) {
+          void this.client.request(CLIENT_REQUESTS.turnInterrupt, { threadId, turnId }).catch(() => {
+            // best effort -- we're synthesizing the result below regardless
+          });
+        }
+        finish({
+          threadId,
+          turnId: turnId ?? "",
+          status: "interrupted",
+          ...selectFinalText(messages),
+          declinedRequests,
+          upstreamErrors,
+        });
+      }, timeoutMs);
+
+      let lateTurnEnded: Promise<void> | undefined;
+      // a turn can end before its turn/start reply arrives (upstream openai/codex#44400); a late
+      // reply then finds its turn already over, with nothing to interrupt or wait for
+      const endedBeforeAck = new Set<string>();
+      const stopNoting = this.client.on(SERVER_NOTIFICATIONS.turnCompleted, (params) => {
+        const p = params as { threadId?: string; turn?: { id?: string } };
+        if (turnId === undefined && p?.threadId === threadId && p.turn?.id !== undefined) endedBeforeAck.add(p.turn.id);
+      });
+      const started = this.client
         .request<{ turn: { id: string } }>(
           CLIENT_REQUESTS.turnStart,
           {
@@ -464,23 +515,20 @@ export class TurnRunner {
             if (held !== undefined && options.model !== undefined) held.model = options.model;
             if (held !== undefined && effort !== undefined) held.effort = effort;
             if (held !== undefined) held.restoreEffort = false;
-            timeoutHandle = setTimeout(() => {
-              const interruptTurnId = turnId as string;
-              void this.client.request(CLIENT_REQUESTS.turnInterrupt, { threadId, turnId: interruptTurnId }).catch(() => {
-                // best effort -- we're synthesizing the result below regardless
-              });
-              finish({
-                threadId,
-                turnId: interruptTurnId,
-                status: "interrupted",
-                ...selectFinalText(messages),
-                declinedRequests,
-                upstreamErrors,
-              });
-            }, timeoutMs);
+            // acknowledged after the deadline: the caller already has its result, so stop the
+            // turn, and hold the thread until it has ended
+            if (settled && !endedBeforeAck.has(turnId)) lateTurnEnded = this.stopLateTurn(threadId, turnId);
           },
         )
-        .catch((err: Error) => fail(err));
+        .then(
+          () => lateTurnEnded,
+          (err: Error) => fail(err),
+        );
+      this.pendingStarts.set(threadId, started);
+      void started.then(() => {
+        stopNoting();
+        if (this.pendingStarts.get(threadId) === started) this.pendingStarts.delete(threadId);
+      });
     });
   }
 

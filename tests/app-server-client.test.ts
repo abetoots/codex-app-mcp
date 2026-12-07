@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -24,6 +27,19 @@ function waitForNotification(client: AppServerClient, method: string): Promise<u
       resolve(params);
     });
   });
+}
+
+function withTimeoutMs<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([promise, new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`still pending after ${ms} ms`)), ms))]);
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const clients: AppServerClient[] = [];
@@ -196,6 +212,88 @@ describe("AppServerClient", () => {
 
     await expect(init).rejects.toBeInstanceOf(AppServerExited);
     expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  // item 5 of the 2026-12-07 reground (the class of upstream #66141): a child whose stdout closes
+  // can never answer, so it counts as down even while the process lives on
+  it("a child that closes its stdout but stays alive fails pending and new requests, and is stopped", async () => {
+    // a shell, as above: announce the pid over stdout, close stdout, stay alive until killed
+    const script = `echo '{"jsonrpc":"2.0","method":"test/pid","params":{"pid":'$$'}}'; exec 1>&-; exec sleep 30`;
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", script] });
+    clients.push(client);
+    const announced = waitForNotification(client, "test/pid") as Promise<{ pid: number }>;
+    const init = client.initialize();
+    init.catch(() => undefined);
+    const { pid } = await announced;
+
+    await expect(init).rejects.toBeInstanceOf(AppServerExited);
+    await expect(client.request(CLIENT_REQUESTS.threadRead, { threadId: "t" })).rejects.toBeInstanceOf(AppServerExited);
+    const isAlive = (): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    await vi.waitFor(() => expect(isAlive()).toBe(false), { timeout: 3000 });
+  });
+
+  it("a child that exits normally still reports its own exit code, not a stdout-close guess", async () => {
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", "exit 7"] });
+    clients.push(client);
+
+    await expect(client.initialize()).rejects.toMatchObject({ exitCode: 7 });
+  });
+
+  it("once stdout has closed, a new request is refused without being written, and the child is reported down only once gone", async () => {
+    // answers initialize with its pid, closes stdout, then ignores SIGTERM and logs every later
+    // stdin line, so a write after the loss would show up
+    const log = join(mkdtempSync(join(tmpdir(), "client-lost-")), "stdin.log");
+    const script = `trap '' TERM; read -r line; echo '{"jsonrpc":"2.0","id":1,"result":{"pid":'$$'}}'; exec 1>&-; while read -r line; do echo "$line" >> '${log}'; done`;
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", script] });
+    clients.push(client);
+    let downAt: number | undefined;
+    const down = new Promise<boolean>((resolve) =>
+      client.onExit(() => {
+        downAt = Date.now();
+        resolve(isAlive(pid));
+      }),
+    );
+    const { pid } = await client.initialize<{ pid: number }>();
+    await vi.waitFor(() => expect(readFileSync(log, "utf8")).toContain("initialized"), { timeout: 2000 });
+    // the child closed stdout before logging that line; give our 'close' event time to land
+    await new Promise((r) => setTimeout(r, 50));
+    expect(downAt, "the client must still be shutting the child down, or this test proves nothing").toBeUndefined();
+
+    await expect(client.request(CLIENT_REQUESTS.threadRead, { threadId: "t" })).rejects.toBeInstanceOf(AppServerExited);
+
+    expect(readFileSync(log, "utf8")).not.toContain("thread/read");
+    expect(await down, "the child was still alive when reported down").toBe(false);
+  });
+
+  it("a handshake whose write already failed is not reported as a success", async () => {
+    // closes stdin before our initialize goes out (EPIPE), then answers it anyway
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", `exec 0<&-; sleep 0.05; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; exec sleep 30`] });
+    clients.push(client);
+    await new Promise((r) => setTimeout(r, 20));
+
+    await expect(client.initialize()).rejects.toBeInstanceOf(AppServerExited);
+  });
+
+  it("a child that closes stdout and then exits on its own reports its own exit code", async () => {
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", "exec 1>&-; sleep 0.05; exit 7"] });
+    clients.push(client);
+
+    await expect(client.initialize()).rejects.toMatchObject({ exitCode: 7 });
+  });
+
+  it("a request queued before initialize() is rejected when the child dies before initialize() is called", async () => {
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", "sleep 0.05; exit 3"] });
+    clients.push(client);
+    const queued = client.request(CLIENT_REQUESTS.threadRead, { threadId: "t" });
+
+    await expect(withTimeoutMs(queued, 2000)).rejects.toBeInstanceOf(AppServerExited);
   });
 
   it("queues requests issued before initialize() resolves and resolves them after the handshake", async () => {
