@@ -1,0 +1,19 @@
+[0.6s] baseline 3 descendants (0 zombie)
+[5.3s] ONE completed "ONE" 7 descendants (0 zombie)
+[8.2s] TWO completed "TWO" 7 descendants (0 zombie)
+[11.4s] THREE completed "THREE" 7 descendants (0 zombie)
+[31.4s] reply on thread ONE ~20 s after its neighbours finished 7 descendants (0 zombie)
+[33.1s] reply completed "ONE" 7 descendants (0 zombie)
+[43.1s] drain 7 descendants (0 zombie)
+[53.1s] drain 7 descendants (0 zombie)
+[63.1s] drain 7 descendants (0 zombie)
+[68.2s] thread/closed 01a25062-26ec-7f32-9e10-80e5a94155e9
+[71.4s] thread/closed 01a25062-325b-7bd3-95e2-1163495d5926
+[73.2s] drain 7 descendants (0 zombie)
+[83.2s] drain 7 descendants (0 zombie)
+[93.2s] drain 3 descendants (3 zombie)
+[95.1s] thread/closed 01a25062-14b7-7bd0-8cd3-f8df5ed11b7e
+[103.2s] drain 0 descendants (0 zombie)
+[113.2s] drain 0 descendants (0 zombie)
+[123.3s] drain 0 descendants (0 zombie)
+[133.3s] drain 0 descendants (0 zombie)

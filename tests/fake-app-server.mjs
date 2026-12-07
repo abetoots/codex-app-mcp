@@ -425,6 +425,7 @@ const scenarios = {
       if (msg.method === "thread/start") {
         replyResult(msg, { thread: { id: "t1" } });
       } else if (msg.method === "thread/resume") {
+        send({ method: "test/echo", params: { receivedResume: msg.params } });
         replyResult(msg, { thread: { id: msg.params.threadId } });
       } else if (msg.method === "thread/read") {
         replyResult(msg, { thread: { id: msg.params.threadId, model: "m1" } });
@@ -456,8 +457,12 @@ const scenarios = {
   // what reached app-server across several processes. serves any number of threads (t1, t2, ..),
   // resumes, and turns; model "m1" supports only low/high effort. a prompt starting with "slow"
   // holds its turn open for half a second; one starting with "hold" holds it until the file
-  // $FAKE_LOG.release exists.
+  // $FAKE_LOG.release exists; one starting with "fail" ends with status "failed". the first $FAKE_RESUME_FAILS thread/resume requests get an error; thread/read reports model $FAKE_READ_MODEL (default m1) for a thread
+  // it has loaded, and null for one it hasn't, as upstream can; $FAKE_RESUME_EXIT exits on a resume;
+  // model/list waits while the file $FAKE_LOG.hold-list exists.
   async "binding-log"() {
+    let resumeFailures = Number(process.env.FAKE_RESUME_FAILS ?? 0);
+    const loaded = new Set();
     appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: "test/env", hasTicket: "AI_DELEGATION_TICKET" in process.env })}\n`);
     const init = await expect("initialize");
     replyResult(init, initializeResult);
@@ -469,12 +474,22 @@ const scenarios = {
       appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: msg.method, params: msg.params })}\n`);
       if (msg.method === "thread/start") {
         threads += 1;
+        loaded.add(`t${threads}`);
         replyResult(msg, { thread: { id: `t${threads}` } });
       } else if (msg.method === "thread/resume") {
-        replyResult(msg, { thread: { id: msg.params.threadId } });
+        if (process.env.FAKE_RESUME_EXIT) process.exit(3);
+        if (resumeFailures > 0) {
+          resumeFailures -= 1;
+          replyError(msg, { code: -32000, message: "thread is shutting down" });
+        } else {
+          loaded.add(msg.params.threadId);
+          replyResult(msg, { thread: { id: msg.params.threadId } });
+        }
       } else if (msg.method === "thread/read") {
-        replyResult(msg, { thread: { id: msg.params.threadId, model: "m1" } });
+        const model = loaded.has(msg.params.threadId) ? (process.env.FAKE_READ_MODEL ?? "m1") : null;
+        replyResult(msg, { thread: { id: msg.params.threadId, model } });
       } else if (msg.method === "model/list") {
+        while (existsSync(`${process.env.FAKE_LOG}.hold-list`)) await sleep(20);
         replyResult(msg, {
           data: [
             {
@@ -497,7 +512,11 @@ const scenarios = {
         send({ method: "turn/started", params: threadStartedItem(threadId, turnId) });
         if (prompt.startsWith("slow")) await sleep(500);
         while (prompt.startsWith("hold") && !existsSync(`${process.env.FAKE_LOG}.release`)) await sleep(20);
-        await finishTurn(threadId, turnId, [{ phase: "final_answer", text: prompt }]);
+        if (prompt.startsWith("fail")) {
+          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: { message: prompt } } } });
+        } else {
+          await finishTurn(threadId, turnId, [{ phase: "final_answer", text: prompt }]);
+        }
       }
     }
   },
@@ -588,6 +607,10 @@ const scenarios = {
     // client times out and interrupts -- reply, but keep A "running" server-side
     const interrupt = await expect("turn/interrupt");
     replyResult(interrupt, {});
+
+    // A's synthesized interrupt released the thread, so B resumes it before its turn/start
+    const resume = await expect("thread/resume");
+    replyResult(resume, { thread: { id: threadId } });
 
     // turn B starts on the same threadId once A's synthesized interrupt unblocks the lock
     const turnStartB = await expect("turn/start");
@@ -689,11 +712,25 @@ const scenarios = {
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
 rl.on("line", (line) => {
   if (line.trim() === "") return;
+  let message;
   try {
-    pushIncoming(JSON.parse(line));
+    message = JSON.parse(line);
   } catch {
     process.stderr.write(`[fake-app-server] malformed json line, skipping: ${line}\n`);
+    return;
   }
+  // every scenario gets thread/unsubscribe answered here, so the scripted scenarios never see the
+  // release a TurnRunner sends after each settled turn. it is logged to $FAKE_LOG when set;
+  // $FAKE_UNSUBSCRIBE=error answers it with a json-rpc error instead.
+  if (message.method === "thread/unsubscribe") {
+    if (process.env.FAKE_LOG) {
+      appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: message.method, params: message.params })}\n`);
+    }
+    if (process.env.FAKE_UNSUBSCRIBE === "error") replyError(message, { code: -32000, message: "unsubscribe failed" });
+    else replyResult(message, { status: "unsubscribed" });
+    return;
+  }
+  pushIncoming(message);
 });
 
 const run = scenarios[scenario];

@@ -3,7 +3,7 @@
 // grant checker (tests/fake-grant-check.mjs). "restart" means a brand new AppServerClient,
 // TurnRunner and tool objects over the same on-disk store; the one test that kills a real
 // server process spawns the built dist/index.js.
-import { copyFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -693,11 +693,13 @@ describe("codex-reply thread binding", () => {
     const first = reply.handler({ ...replyInput, threadId: "t1", prompt: "hold one" }, extra);
     await waitFor(() => calls(env, "turn/start").length === 2, "first reply turn");
     const second = reply.handler({ ...replyInput, threadId: "t1", prompt: "second" }, extra);
-    // start (2 checks) + first reply (2) + second reply's handler check
-    await waitFor(() => lines(env.requestsLog).length === 5, "second reply's handler check");
+    // start (2 checks) + first reply (3: its handler, before its resume, before its turn) +
+    // second reply's handler check. the first reply resumes either way: after a restart the
+    // thread is unknown, and without one the start's turn released it.
+    await waitFor(() => lines(env.requestsLog).length === 6, "second reply's handler check");
     // nothing is checked while the second reply sits in the queue
     await new Promise((r) => setTimeout(r, 300));
-    expect(lines(env.requestsLog)).toHaveLength(5);
+    expect(lines(env.requestsLog)).toHaveLength(6);
     setFixture(env, { byPhase: { start: granted(), resume: denied("revoked") } });
     writeFileSync(`${env.logFile}.release`, "");
 
@@ -705,9 +707,61 @@ describe("codex-reply thread binding", () => {
     const refused = await second;
     expect(refused.isError).toBe(true);
     expect(textOf(refused)).toContain("revoked");
-    expect(lines(env.requestsLog)).toHaveLength(6);
+    // the second reply found the thread loaded behind the first, so it needed no resume
+    expect(lines(env.requestsLog)).toHaveLength(7);
     expect(calls(env, "turn/start")).toHaveLength(2);
-    if (restart) expect(calls(env, "thread/resume")).toHaveLength(1);
+    expect(calls(env, "thread/resume")).toHaveLength(1);
+  });
+
+  it("a grant revoked after a reply's own check stops the resume of a released thread", async () => {
+    const env = makeEnv({ byPhase: { start: granted(), resume: granted() } });
+    const { codex, reply } = await boot(env);
+    await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
+    await waitFor(() => calls(env, "thread/unsubscribe").length === 1, "the start's release");
+    // the reply's handler check is call n; deny call n + 1, the check before the resume
+    const n = lines(env.requestsLog).length;
+    const sequence: Array<Record<string, unknown> | null> = Array(n + 2).fill(null);
+    sequence[n + 1] = denied("revoked");
+    setFixture(env, { byPhase: { start: granted(), resume: granted() }, sequence });
+
+    const refused = await reply.handler({ ...replyInput, threadId: "t1", prompt: "second" }, extra);
+
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain("revoked");
+    expect(calls(env, "thread/resume")).toHaveLength(0);
+    expect(calls(env, "turn/start")).toHaveLength(1);
+  });
+
+  it("after a restart, a reply's effort is checked against the model the resumed thread runs", async () => {
+    const env = makeEnv();
+    // no model: before the resume, thread/read reports none, so only a check after it can tell
+    await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd }, extra);
+    const { reply } = await boot(env);
+
+    const refused = await reply.handler({ ...replyInput, threadId: "t1", effort: "turbo" }, extra);
+
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain("turbo");
+    expect(calls(env, "turn/start")).toHaveLength(1);
+  });
+
+  it("a grant revoked while a reply's effort is being looked up stops its turn", async () => {
+    const env = makeEnv();
+    const { codex, reply } = await boot(env);
+    await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
+    await waitFor(() => calls(env, "thread/unsubscribe").length === 1, "the start's release");
+    writeFileSync(`${env.logFile}.hold-list`, "");
+
+    const pending = reply.handler({ ...replyInput, threadId: "t1", effort: "low" }, extra);
+    await waitFor(() => calls(env, "model/list").length === 1, "the effort lookup");
+    setFixture(env, { decision: denied("revoked") });
+    unlinkSync(`${env.logFile}.hold-list`);
+    const refused = await pending;
+
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain("revoked");
+    expect(calls(env, "turn/start")).toHaveLength(1);
+    await waitFor(() => calls(env, "thread/unsubscribe").length === 2, "the refused reply's release");
   });
 
   it("a model changed by a reply survives a restart", async () => {

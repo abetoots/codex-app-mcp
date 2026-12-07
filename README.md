@@ -78,8 +78,13 @@ turn and every later turn in the thread, so `codex-reply` without either keeps
 whatever the thread last used. Valid `effort` values depend on the model (for
 `gpt-6.1-sol`: low, medium, high, xhigh, max, ultra). The server checks the
 requested effort against the model's advertised list and refuses it, without
-sending anything, if it isn't there. Codex itself would store an invalid value
+sending a turn, if it isn't there. Codex itself would store an invalid value
 and fail every later turn on that thread.
+
+**Threads are released between turns.** Once a thread's last queued turn
+settles, the server unsubscribes from it, and app-server stops the thread and
+its MCP servers after about 60 s idle. The next `codex-reply` resumes it from
+its saved history, so a reply after a pause starts those MCP servers again.
 
 ### Thread bindings
 

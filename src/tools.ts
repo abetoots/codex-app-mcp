@@ -37,7 +37,7 @@ async function effortError(
   if (!supported || supported.efforts.includes(effort)) return undefined;
   return (
     `effort "${effort}" is not supported by model ${supported.model}; supported values: ` +
-    `${supported.efforts.join(", ")}. Nothing was sent to Codex.`
+    `${supported.efforts.join(", ")}. No turn was sent to Codex.`
   );
 }
 
@@ -76,9 +76,9 @@ async function allowedDecision(deps: BindingDeps, req: GrantRequest, boundHash?:
   try {
     decision = await deps.grants.check(req);
   } catch (err) {
-    throw new Error(`grant check failed: ${errorMessage(err)}. Nothing was sent to Codex.`);
+    throw new Error(`grant check failed: ${errorMessage(err)}. No turn was sent to Codex.`);
   }
-  if (!decision.allowed) throw new Error(`refused by the grant check (${decision.reason}). Nothing was sent to Codex.`);
+  if (!decision.allowed) throw new Error(`refused by the grant check (${decision.reason}). No turn was sent to Codex.`);
   if (boundHash !== undefined && decision.effectiveHash !== boundHash) throw new Error(SCOPE_CHANGED_TEXT);
   return decision;
 }
@@ -462,6 +462,9 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
   const handler: ToolCallback<typeof codexReplyInputSchema> = async (input, extra) => {
     // the zod .refine() above guarantees one of these is set before the handler ever runs
     const threadId = (input.threadId ?? input.conversationId) as string;
+    // set by beforeStart: the effort is checked after any resume, against the model the turn
+    // will run, since an unloaded thread can report no model at all
+    let invalidEffort: string | undefined;
 
     try {
       // the thread's project, grant and settings come from its binding, never from the caller
@@ -494,8 +497,6 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
         model: bound.model,
         ...(bound.ticketId !== undefined ? { config: delegateConfig(bound.ticketId) } : {}),
       });
-      const invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId });
-      if (invalidEffort !== undefined) return buildRejectedResult(new Error(invalidEffort), threadId, []);
       const turnResult = await runTurnWithProgress(
         turnRunner,
         threadId,
@@ -504,9 +505,15 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
           timeoutMs: input["timeout-seconds"] * 1000,
           model: input.model,
           effort: input.effort,
-          // under the thread's lock: the check again after any queue wait, then the model switch
-          // is recorded, so a restart resumes on the model the thread last used
+          // the check again right before any resume, which loads the thread's MCP servers
+          beforeResume: async () => void (await allowedDecision(deps, resumeRequest, bound.effectiveHash)),
+          // under the thread's lock, after any queue wait and resume: the effort check, the grant
+          // check again, then the model switch is recorded, so a restart resumes on the model the
+          // thread last used
           beforeStart: async () => {
+            invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId });
+            if (invalidEffort !== undefined) throw new Error(invalidEffort);
+            // the grant check comes last, so no lookup can outlast a revocation it missed
             await allowedDecision(deps, resumeRequest, bound.effectiveHash);
             if (input.model === undefined) return;
             const fresh = await deps.bindings.load(threadId);
@@ -518,6 +525,7 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
       );
       return buildToolResult(turnResult, []);
     } catch (err) {
+      if (invalidEffort !== undefined) return buildRejectedResult(new Error(invalidEffort), threadId, []);
       // unlike `codex`, we always had an id -- it came from the caller, not from startThread --
       // so structuredContent.threadId is always present here, error or not.
       const message = errorMessage(err);

@@ -321,10 +321,22 @@ describe("turnId visibility for same-chunk notifications", () => {
 });
 
 describe("ensureThread", () => {
-  it("resumes an unknown thread id (fresh process) via thread/resume", async () => {
-    const runner = await makeRunner("resume");
+  const newLog = (): string => join(mkdtempSync(join(tmpdir(), "turn-runner-ensure-")), "app-server.log");
+  const sent = (logFile: string): string[] =>
+    existsSync(logFile)
+      ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => (JSON.parse(l) as { method: string }).method)
+          .filter((m) => m !== "test/env")
+      : [];
 
-    await expect(withTimeout(runner.ensureThread("old-thread", readOnlySettings), 1000, "ensureThread")).resolves.toBeUndefined();
+  it("sends nothing itself; the next turn on an unknown thread id resumes it, then starts the turn", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+
+    await runner.ensureThread("old-thread", readOnlySettings);
+    expect(sent(logFile).filter((m) => m.startsWith("thread/") || m.startsWith("turn/"))).toEqual([]);
+
+    expect((await runner.runTurn("old-thread", "hi")).text).toBe("hi");
+    expect(sent(logFile).slice(0, 2)).toEqual(["thread/resume", "turn/start"]);
   });
 
   it("is a no-op for a threadId this instance already knows about via startThread", async () => {
@@ -338,32 +350,22 @@ describe("ensureThread", () => {
     expect(elapsed).toBeLessThan(50);
   });
 
-  it("is a no-op on a second call for an id it just resumed", async () => {
-    const runner = await makeRunner("resume");
-    await runner.ensureThread("old-thread", readOnlySettings);
+  it("sends one thread/resume for two concurrent turns on the same never-before-seen id", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
 
-    const start = Date.now();
-    await withTimeout(runner.ensureThread("old-thread", readOnlySettings), 250, "second ensureThread");
-    const elapsed = Date.now() - start;
+    await Promise.all([runner.ensureThread("old-thread", readOnlySettings), runner.ensureThread("old-thread", readOnlySettings)]);
+    await Promise.all([runner.runTurn("old-thread", "a"), runner.runTurn("old-thread", "b")]);
 
-    expect(elapsed).toBeLessThan(50);
+    expect(sent(logFile).filter((m) => m === "thread/resume")).toHaveLength(1);
   });
 
-  it("does not send a second thread/resume for two concurrent calls on the same never-before-seen id", async () => {
-    const runner = await makeRunner("resume");
+  it("a thread/resume error rejects the turn that needed it, and no turn/start is sent", async () => {
+    const runner = await makeRunner("resume-error");
 
-    // the "resume" fake-server scenario replies immediately to the first thread/resume it sees,
-    // but delays 300ms before replying to a second one -- a well-behaved ensureThread must never
-    // send that second request, so both calls here should settle well within that delay
-    const start = Date.now();
-    await withTimeout(
-      Promise.all([runner.ensureThread("old-thread", readOnlySettings), runner.ensureThread("old-thread", readOnlySettings)]),
-      250,
-      "concurrent ensureThread",
-    );
-    const elapsed = Date.now() - start;
+    await runner.ensureThread("old-thread", readOnlySettings);
 
-    expect(elapsed).toBeLessThan(250);
+    await expect(withTimeout(runner.runTurn("old-thread", "hi"), 1000, "runTurn")).rejects.toThrow("thread resume failed");
   });
 });
 
@@ -379,6 +381,7 @@ describe("thread/resume settings and beforeStart", () => {
     const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
 
     await runner.ensureThread("old", { cwd: "/tmp/x", approvalPolicy: "on-request", sandbox: "workspace-write", model: "mA" });
+    await runner.runTurn("old", "hi");
 
     expect(logged(logFile).find((l) => l.method === "thread/resume")?.params).toEqual({
       threadId: "old",
@@ -386,6 +389,8 @@ describe("thread/resume settings and beforeStart", () => {
       approvalPolicy: "on-request",
       sandbox: "workspace-write",
       model: "mA",
+      // the bridge discards the resume's reply, so it asks app-server not to send the history
+      excludeTurns: true,
     });
   });
 
@@ -424,5 +429,391 @@ describe("thread/resume settings and beforeStart", () => {
     expect(logged(logFile).filter((l) => l.method === "turn/start")).toHaveLength(0);
     // and the thread's queue is not stuck behind the failed call
     expect((await runner.runTurn(threadId, "next")).text).toBe("next");
+  });
+});
+
+// issue #3: a loaded thread keeps its MCP servers running, so the runner unsubscribes each thread
+// once its last queued turn settles; app-server then unloads it after its idle delay (probe:
+// docs/research/2026-12-07-reground/probe/README.md), and the next turn resumes it.
+describe("thread release", () => {
+  type Line = { method: string; params: Record<string, unknown> };
+  const newLog = (): string => join(mkdtempSync(join(tmpdir(), "turn-runner-release-")), "app-server.log");
+  function logged(logFile: string): Line[] {
+    if (!existsSync(logFile)) return [];
+    return readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line);
+  }
+  const methods = (logFile: string): string[] =>
+    logged(logFile).map((l) => l.method).filter((m) => m.startsWith("thread/") || m === "turn/start");
+  const unsubscribes = (logFile: string, threadId: string): Line[] =>
+    logged(logFile).filter((l) => l.method === "thread/unsubscribe" && l.params.threadId === threadId);
+  async function untilUnsubscribed(logFile: string, threadId: string, count = 1): Promise<void> {
+    const deadline = Date.now() + 2000;
+    while (unsubscribes(logFile, threadId).length < count) {
+      if (Date.now() > deadline) throw new Error(`no thread/unsubscribe #${count} for ${threadId}`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  // long enough for a release that was going to be sent to reach the log
+  const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 150));
+
+  async function releaseRunner(env: Record<string, string> = {}): Promise<{ runner: TurnRunner; logFile: string }> {
+    const logFile = newLog();
+    const client = tracked("binding-log", { FAKE_LOG: logFile, ...env });
+    await client.initialize();
+    return { runner: new TurnRunner(client, { resumeRetryMs: 10 }), logFile };
+  }
+
+  const settings: ThreadSettings = {
+    cwd: "/tmp/x",
+    approvalPolicy: "on-request",
+    sandbox: "workspace-write",
+    model: "mA",
+    config: { mcp_servers: { claude: { command: "c" } } },
+  };
+
+  it("unsubscribes a thread once its turn settles, and the next turn resumes it with the settings it started with", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+
+    expect((await runner.runTurn(threadId, "a")).text).toBe("a");
+    await untilUnsubscribed(logFile, threadId);
+    expect((await runner.runTurn(threadId, "b")).text).toBe("b");
+    await untilUnsubscribed(logFile, threadId, 2);
+
+    expect(methods(logFile)).toEqual([
+      "thread/start",
+      "turn/start",
+      "thread/unsubscribe",
+      "thread/resume",
+      "turn/start",
+      "thread/unsubscribe",
+    ]);
+    expect(unsubscribes(logFile, threadId)[0].params).toEqual({ threadId });
+    expect(logged(logFile).find((l) => l.method === "thread/resume")?.params).toEqual({ threadId, ...settings, excludeTurns: true });
+  });
+
+  it("a resume carries the instructions the thread started with, and the turn after it gets back the thread's last effort", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread({ ...settings, baseInstructions: "base", developerInstructions: "dev" });
+
+    await runner.runTurn(threadId, "a", { effort: "high" });
+    await untilUnsubscribed(logFile, threadId);
+    await runner.runTurn(threadId, "b");
+
+    expect(logged(logFile).find((l) => l.method === "thread/resume")?.params).toMatchObject({
+      baseInstructions: "base",
+      developerInstructions: "dev",
+    });
+    // thread/resume has no effort field, and an explicit model on it resets the effort upstream
+    expect(logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.effort)).toEqual(["high", "high"]);
+  });
+
+  it("does not repeat the effort on a turn that didn't need a resume", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+
+    await Promise.all([runner.runTurn(threadId, "slow a", { effort: "high" }), runner.runTurn(threadId, "b")]);
+
+    expect(logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.effort)).toEqual(["high", undefined]);
+  });
+
+  it("resumes a released thread before beforeStart runs, so its checks come after any wait on the resume", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+    let seen: string[] = [];
+
+    await runner.runTurn(threadId, "b", {
+      beforeStart: async () => {
+        seen = methods(logFile);
+      },
+    });
+
+    expect(seen.slice(-1)).toEqual(["thread/resume"]);
+  });
+
+  it("a call refused in beforeStart doesn't release the thread while another turn waits behind it", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+    const refuse = async (): Promise<void> => {
+      throw new Error("revoked");
+    };
+
+    const refused = runner.runTurn(threadId, "never sent", { beforeStart: refuse });
+    const next = runner.runTurn(threadId, "b");
+    await expect(refused).rejects.toThrow("revoked");
+    expect((await next).text).toBe("b");
+    await untilUnsubscribed(logFile, threadId, 2);
+    await settle();
+
+    expect(methods(logFile).slice(2)).toEqual(["thread/unsubscribe", "thread/resume", "turn/start", "thread/unsubscribe"]);
+  });
+
+  it("the effort a resume owes is still sent by the next turn when the turn that resumed was refused", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a", { effort: "high" });
+    await untilUnsubscribed(logFile, threadId);
+    const refuse = async (): Promise<void> => {
+      throw new Error("revoked");
+    };
+
+    const refused = runner.runTurn(threadId, "never sent", { beforeStart: refuse });
+    const next = runner.runTurn(threadId, "b");
+    await expect(refused).rejects.toThrow("revoked");
+    await next;
+
+    expect(logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.effort)).toEqual(["high", "high"]);
+  });
+
+  it("only the first turn started after a resume re-sends the effort", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a", { effort: "high" });
+    await untilUnsubscribed(logFile, threadId);
+
+    await Promise.all([runner.runTurn(threadId, "slow b"), runner.runTurn(threadId, "c")]);
+
+    expect(logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.effort)).toEqual(["high", "high", undefined]);
+  });
+
+  it("beforeResume runs before each resume attempt, retry included", async () => {
+    const { runner, logFile } = await releaseRunner({ FAKE_RESUME_FAILS: "1" });
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+    const resumesSeen: number[] = [];
+
+    await runner.runTurn(threadId, "b", {
+      beforeResume: async () => {
+        resumesSeen.push(logged(logFile).filter((l) => l.method === "thread/resume").length);
+      },
+    });
+
+    expect(resumesSeen).toEqual([0, 1]);
+  });
+
+  it("beforeResume isn't called for a turn on a thread the runner holds loaded", async () => {
+    const { runner } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+    let calls = 0;
+
+    await runner.runTurn(threadId, "a", { beforeResume: async () => void (calls += 1) });
+
+    expect(calls).toBe(0);
+  });
+
+  it("a throw from beforeResume ends the call without resuming the thread or starting a turn", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+    let checks = 0;
+    const refuse = async (): Promise<void> => {
+      checks += 1;
+      throw new Error("revoked");
+    };
+
+    await expect(runner.runTurn(threadId, "b", { beforeResume: refuse })).rejects.toThrow("revoked");
+    await settle();
+
+    // a refusal isn't a failed resume, so it isn't retried; and the thread, never loaded again,
+    // isn't released twice
+    expect(checks).toBe(1);
+    expect(methods(logFile)).toEqual(["thread/start", "turn/start", "thread/unsubscribe"]);
+  });
+
+  it("supportedEfforts checks the model the runner holds for the thread, which is what a resume applies", async () => {
+    // thread/read would report mZ, which model/list doesn't list
+    const { runner } = await releaseRunner({ FAKE_READ_MODEL: "mZ" });
+    await runner.ensureThread("old", { ...settings, model: "m1" });
+
+    expect(await runner.supportedEfforts({ threadId: "old" })).toEqual({ model: "m1", efforts: ["low", "high"] });
+  });
+
+  it("after a release, the settings this runner holds win over a caller's copy passed to ensureThread", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a", { model: "mB" });
+    await untilUnsubscribed(logFile, threadId);
+
+    // e.g. a codex-reply that read the thread's binding before the model switch was saved
+    await runner.ensureThread(threadId, { ...settings, model: "mStale" });
+    await runner.runTurn(threadId, "b");
+
+    const resumes = logged(logFile).filter((l) => l.method === "thread/resume");
+    expect(resumes.map((l) => l.params.model)).toEqual(["mB"]);
+  });
+
+  it("a turn on a released thread that this runner first resumed resumes it again with the settings ensureThread got", async () => {
+    const { runner, logFile } = await releaseRunner();
+    await runner.ensureThread("old", settings);
+    await runner.runTurn("old", "a");
+    await untilUnsubscribed(logFile, "old");
+
+    expect((await runner.runTurn("old", "b")).text).toBe("b");
+
+    const resumes = logged(logFile).filter((l) => l.method === "thread/resume");
+    expect(resumes.map((l) => l.params)).toEqual([
+      { threadId: "old", ...settings, excludeTurns: true },
+      { threadId: "old", ...settings, excludeTurns: true },
+    ]);
+  });
+
+  it("holds the release while another turn is queued on the thread, and sends one after the last settles", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+
+    await Promise.all([runner.runTurn(threadId, "slow a"), runner.runTurn(threadId, "b")]);
+    await untilUnsubscribed(logFile, threadId);
+    await settle();
+
+    expect(methods(logFile)).toEqual(["thread/start", "turn/start", "turn/start", "thread/unsubscribe"]);
+  });
+
+  it("releases only the thread whose turn settled", async () => {
+    const { runner, logFile } = await releaseRunner();
+    // a thread released once already; no further turn of its own settles
+    await runner.ensureThread("idle", settings);
+    await runner.runTurn("idle", "x");
+    await untilUnsubscribed(logFile, "idle");
+    const { threadId } = await runner.startThread(settings);
+
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+    await settle();
+
+    expect(unsubscribes(logFile, "idle")).toHaveLength(1);
+  });
+
+  it("releases a thread whose turn failed", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+
+    expect((await runner.runTurn(threadId, "fail")).status).toBe("failed");
+    await untilUnsubscribed(logFile, threadId);
+  });
+
+  it("releases a thread whose turn hit the local timeout", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+
+    expect((await runner.runTurn(threadId, "hold", { timeoutMs: 50 })).status).toBe("interrupted");
+    await untilUnsubscribed(logFile, threadId);
+  });
+
+  it("keeps a fresh thread loaded when no turn ever started on it, since app-server can't resume a thread with no rollout", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+    const refuse = async (): Promise<void> => {
+      throw new Error("revoked");
+    };
+
+    await expect(runner.runTurn(threadId, "never sent", { beforeStart: refuse })).rejects.toThrow("revoked");
+    await settle();
+    expect(methods(logFile)).toEqual(["thread/start"]);
+
+    await runner.runTurn(threadId, "b");
+    await untilUnsubscribed(logFile, threadId);
+    expect(methods(logFile)).toEqual(["thread/start", "turn/start", "thread/unsubscribe"]);
+  });
+
+  it("releases a resumed thread even when its turn never started, since a resumed thread has a rollout", async () => {
+    const { runner, logFile } = await releaseRunner();
+    await runner.ensureThread("old", settings);
+    const refuse = async (): Promise<void> => {
+      throw new Error("revoked");
+    };
+
+    await expect(runner.runTurn("old", "never sent", { beforeStart: refuse })).rejects.toThrow("revoked");
+    await untilUnsubscribed(logFile, "old");
+  });
+
+  it("swallows a failed unsubscribe, and the next turn still resumes the thread", async () => {
+    const { runner, logFile } = await releaseRunner({ FAKE_UNSUBSCRIBE: "error" });
+    const { threadId } = await runner.startThread(settings);
+
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+    await settle();
+
+    expect((await runner.runTurn(threadId, "b")).text).toBe("b");
+    expect(methods(logFile)).toContain("thread/resume");
+  });
+
+  it("resumes with the model a turn last switched to, not the one the thread started with", async () => {
+    const { runner, logFile } = await releaseRunner();
+    const { threadId } = await runner.startThread(settings);
+
+    await runner.runTurn(threadId, "a", { model: "mB" });
+    await untilUnsubscribed(logFile, threadId);
+    await runner.runTurn(threadId, "b");
+
+    expect(logged(logFile).find((l) => l.method === "thread/resume")?.params.model).toBe("mB");
+  });
+
+  it("retries thread/resume once for a thread it released", async () => {
+    const { runner, logFile } = await releaseRunner({ FAKE_RESUME_FAILS: "1" });
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+
+    expect((await runner.runTurn(threadId, "b")).text).toBe("b");
+    expect(logged(logFile).filter((l) => l.method === "thread/resume")).toHaveLength(2);
+  });
+
+  it("gives up after the one retry, with the resume's own error", async () => {
+    const { runner, logFile } = await releaseRunner({ FAKE_RESUME_FAILS: "2" });
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+
+    await expect(runner.runTurn(threadId, "b")).rejects.toThrow("thread is shutting down");
+    expect(logged(logFile).filter((l) => l.method === "thread/resume")).toHaveLength(2);
+    expect(logged(logFile).filter((l) => l.method === "turn/start")).toHaveLength(1);
+  });
+
+  it("does not retry thread/resume for a thread it never released", async () => {
+    const { runner, logFile } = await releaseRunner({ FAKE_RESUME_FAILS: "1" });
+
+    await runner.ensureThread("old", settings);
+    await expect(runner.runTurn("old", "a")).rejects.toThrow("thread is shutting down");
+    expect(logged(logFile).filter((l) => l.method === "thread/resume")).toHaveLength(1);
+  });
+
+  it("unsubscribes after a failed resume, since app-server may have subscribed before failing it", async () => {
+    // one failure for "old" (never released, so not retried), then two for the released thread
+    const { runner, logFile } = await releaseRunner({ FAKE_RESUME_FAILS: "3" });
+    await runner.ensureThread("old", settings);
+    await expect(runner.runTurn("old", "a")).rejects.toThrow("thread is shutting down");
+    await untilUnsubscribed(logFile, "old");
+
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "b");
+    await untilUnsubscribed(logFile, threadId);
+    // a released thread whose resume and its retry both fail
+    await expect(runner.runTurn(threadId, "c")).rejects.toThrow("thread is shutting down");
+    await untilUnsubscribed(logFile, threadId, 2);
+  });
+
+  it("a failed resume's cleanup counts as a release, so the next resume of that thread gets the retry", async () => {
+    const { runner, logFile } = await releaseRunner({ FAKE_RESUME_FAILS: "2" });
+    await runner.ensureThread("old", settings);
+    await expect(runner.runTurn("old", "a")).rejects.toThrow("thread is shutting down");
+
+    expect((await runner.runTurn("old", "b")).text).toBe("b");
+    expect(logged(logFile).filter((l) => l.method === "thread/resume")).toHaveLength(3);
+  });
+
+  it("doesn't retry a resume when app-server exits, and reports that exit", async () => {
+    const { runner, logFile } = await releaseRunner({ FAKE_RESUME_EXIT: "1" });
+    const { threadId } = await runner.startThread(settings);
+    await runner.runTurn(threadId, "a");
+    await untilUnsubscribed(logFile, threadId);
+
+    await expect(runner.runTurn(threadId, "b")).rejects.toMatchObject({ name: "AppServerExited", exitCode: 3 });
   });
 });

@@ -1,7 +1,7 @@
 // composes thread/start | thread/resume -> turn/start against an AppServerClient, collects the
 // agentMessage items a turn produces, and answers the approval/input requests the app-server
 // sends mid-turn. this is the layer tools.ts (task 6) calls; it knows nothing about MCP.
-import type { AppServerClient, AppServerExited } from "./app-server-client.js";
+import { AppServerExited, type AppServerClient } from "./app-server-client.js";
 import { CLIENT_REQUESTS, SERVER_NOTIFICATIONS, type ServerRequestMethod } from "./protocol.js";
 import { DECLINE_RESPONSES } from "./responses.js";
 
@@ -21,6 +21,16 @@ export interface StartThreadOptions extends ThreadSettings {
   developerInstructions?: string;
 }
 
+// what this runner holds per thread to resume it: the settings it was started or resumed with,
+// updated by each turn's model and effort overrides
+interface HeldSettings extends ThreadSettings {
+  baseInstructions?: string;
+  developerInstructions?: string;
+  effort?: string;
+  // set by a resume, cleared once a turn/start is acknowledged: the effort still to be re-sent
+  restoreEffort?: boolean;
+}
+
 export interface RunTurnOptions {
   timeoutMs?: number;
   // per-turn overrides, sent on turn/start only when set. app-server applies them to "this turn
@@ -32,6 +42,10 @@ export interface RunTurnOptions {
   // so a check made before the wait can be made again after it. a throw ends the call without
   // sending turn/start.
   beforeStart?: () => Promise<void>;
+  // awaited before each thread/resume attempt this turn needs (a released thread, or one from
+  // another process), so a check made before the queue wait gates the resume too. a throw ends
+  // the call without resuming.
+  beforeResume?: () => Promise<void>;
 }
 
 export interface TurnResult {
@@ -48,6 +62,15 @@ export interface TurnResult {
 }
 
 const DEFAULT_TIMEOUT_MS = 900_000; // 15 minutes
+// a resume can land in the ~2 s between app-server deciding to unload a released thread and
+// thread/closed (probe, docs/research/2026-12-07-reground/probe/README.md), so one retry waits
+// that out. shortcut: a fixed wait, not keyed to thread/closed; upgrade if a retry is seen failing.
+const DEFAULT_RESUME_RETRY_MS = 3_000;
+
+export interface TurnRunnerOptions {
+  // the wait before the one retry of a failed thread/resume on a thread this runner released
+  resumeRetryMs?: number;
+}
 
 interface AgentMessage {
   text: string;
@@ -139,19 +162,29 @@ interface ListedModel {
 
 export class TurnRunner {
   private modelsPromise: Promise<ListedModel[]> | undefined;
-  // thread ids this instance itself created or resumed -- ensureThread() is a no-op for these
+  // thread ids this instance itself created or resumed and hasn't released since --
+  // ensureThread() is a no-op for these
   private readonly knownThreadIds = new Set<string>();
+  // how to resume each thread, so a turn on a released thread can resume it under its lock
+  private readonly threadSettings = new Map<string, HeldSettings>();
+  // threads app-server keeps a rollout for (a turn started on them, or they were resumed):
+  // only these may be released, since a thread with no rollout can't be resumed
+  private readonly resumable = new Set<string>();
+  // threads this instance released; a failed resume of one of these is retried once
+  private readonly released = new Set<string>();
+  private readonly resumeRetryMs: number;
   // one queued promise per threadId, so a second runTurn() on the same thread waits for the
   // first to settle; different threads get independent queues and run concurrently.
   private readonly threadLocks = new Map<string, Promise<unknown>>();
-  // one in-flight thread/resume promise per threadId, so two concurrent ensureThread() calls
-  // for the same never-before-seen id share a single thread/resume instead of both firing one.
-  private readonly ensureThreadLocks = new Map<string, Promise<void>>();
   // declinedRequests list for whichever turn is currently active on a given threadId, so the
   // single onServerRequest dispatcher below knows where to record a decline.
   private readonly activeDeclines = new Map<string, string[]>();
 
-  constructor(private readonly client: AppServerClient) {
+  constructor(
+    private readonly client: AppServerClient,
+    options: TurnRunnerOptions = {},
+  ) {
+    this.resumeRetryMs = options.resumeRetryMs ?? DEFAULT_RESUME_RETRY_MS;
     this.client.onServerRequest((method, params) => this.handleServerRequest(method, params));
   }
 
@@ -167,6 +200,7 @@ export class TurnRunner {
     });
     const threadId = result.thread.id;
     this.knownThreadIds.add(threadId);
+    this.threadSettings.set(threadId, { ...options });
     return { threadId };
   }
 
@@ -178,7 +212,8 @@ export class TurnRunner {
   // brand-new model codex doesn't advertise yet is never locked out -- this is a guard, not a gate.
   async supportedEfforts(target: { model?: string; threadId?: string }): Promise<SupportedEfforts | undefined> {
     try {
-      let model = target.model;
+      // the held model is what a resume will apply, so it beats the persisted one thread/read reports
+      let model = target.model ?? (target.threadId !== undefined ? this.threadSettings.get(target.threadId)?.model : undefined);
       if (model === undefined && target.threadId !== undefined) {
         const read = await this.client.request<{ thread?: { model?: string } }>(CLIENT_REQUESTS.threadRead, {
           threadId: target.threadId,
@@ -217,35 +252,55 @@ export class TurnRunner {
     return this.modelsPromise;
   }
 
-  // no-op when this instance already knows threadId is live (it started or resumed it itself);
-  // otherwise calls thread/resume with the given settings so a thread from a previous process can
-  // be continued.
+  // records how to resume threadId, unless this instance already holds its settings: those
+  // follow every turn's model and effort switch, so they are fresher than a caller's copy. the
+  // resume itself waits for the thread's next turn, under its lock, so it can't interleave with
+  // a release, and a call that fails before its turn never leaves the thread subscribed.
   async ensureThread(threadId: string, settings: ThreadSettings): Promise<void> {
-    if (this.knownThreadIds.has(threadId)) return;
+    if (!this.threadSettings.has(threadId)) this.threadSettings.set(threadId, { ...settings });
+  }
 
-    // a second concurrent call for the same id joins the first's in-flight thread/resume
-    // instead of sending its own -- mirrors threadLocks' per-thread serialization above.
-    const pending = this.ensureThreadLocks.get(threadId);
-    if (pending) return pending;
-
-    const promise = (async (): Promise<void> => {
-      await this.client.request(CLIENT_REQUESTS.threadResume, {
+  private async resume(threadId: string, settings: HeldSettings, before?: () => Promise<void>): Promise<void> {
+    let sent = false;
+    const resume = (): Promise<unknown> => {
+      sent = true;
+      return this.client.request(CLIENT_REQUESTS.threadResume, {
         threadId,
         cwd: settings.cwd,
         approvalPolicy: settings.approvalPolicy,
         sandbox: settings.sandbox,
         model: settings.model,
         config: settings.config,
+        baseInstructions: settings.baseInstructions,
+        developerInstructions: settings.developerInstructions,
+        // the reply is discarded, so don't have app-server send the whole history back
+        excludeTurns: true,
       });
-      this.knownThreadIds.add(threadId);
-    })();
-
-    this.ensureThreadLocks.set(threadId, promise);
+    };
     try {
-      await promise;
-    } finally {
-      this.ensureThreadLocks.delete(threadId);
+      // only a failed request is retried; a throw from `before` ends the call
+      await before?.();
+      try {
+        await resume();
+      } catch (err) {
+        if (!this.released.has(threadId) || err instanceof AppServerExited) throw err;
+        await new Promise((resolve) => setTimeout(resolve, this.resumeRetryMs));
+        await before?.();
+        await resume();
+      }
+    } catch (err) {
+      // app-server can subscribe this connection before a resume fails; the unsubscribe can
+      // start an unload, so a later resume of this thread gets the retry, like any release
+      if (sent) {
+        this.released.add(threadId);
+        this.unsubscribe(threadId);
+      }
+      throw err;
     }
+    this.knownThreadIds.add(threadId);
+    this.resumable.add(threadId);
+    this.released.delete(threadId);
+    settings.restoreEffort = true;
   }
 
   // runs one turn on threadId. concurrent calls for the SAME threadId are serialized: the next
@@ -258,19 +313,42 @@ export class TurnRunner {
       () => this.runTurnOnce(threadId, prompt, options),
     );
     // never let a rejection here block the next queued turn; the rejection itself still
-    // propagates to whoever is awaiting the `run` promise this method returns.
-    this.threadLocks.set(
-      threadId,
-      run.then(
-        () => undefined,
-        () => undefined,
-      ),
+    // propagates to whoever is awaiting the `run` promise this method returns. once settled, the
+    // thread is released unless another turn has queued behind this one.
+    const tail: Promise<unknown> = run.then(
+      () => this.releaseIfIdle(threadId, tail),
+      () => this.releaseIfIdle(threadId, tail),
     );
+    this.threadLocks.set(threadId, tail);
     return run;
   }
 
+  // unsubscribes threadId when `tail` is still the last thing queued on it. it leaves
+  // knownThreadIds in the same tick, so any later ensureThread() or turn resumes it first.
+  private releaseIfIdle(threadId: string, tail: Promise<unknown>): void {
+    if (this.threadLocks.get(threadId) !== tail) return;
+    this.threadLocks.delete(threadId);
+    // nothing to release: a thread with no rollout, or one this call never got loaded again
+    if (!this.resumable.has(threadId) || !this.knownThreadIds.has(threadId)) return;
+    this.knownThreadIds.delete(threadId);
+    this.released.add(threadId);
+    this.unsubscribe(threadId);
+  }
+
+  // best effort: a failed unsubscribe only leaves the thread loaded, as before releases existed
+  private unsubscribe(threadId: string): void {
+    void this.client.request(CLIENT_REQUESTS.threadUnsubscribe, { threadId }).catch(() => undefined);
+  }
+
   private async runTurnOnce(threadId: string, prompt: string, options: RunTurnOptions): Promise<TurnResult> {
+    // a thread from another process, or one released since its last turn: resume it first, so
+    // beforeStart's checks run after any wait on the resume
+    const held = this.threadSettings.get(threadId);
+    if (held !== undefined && !this.knownThreadIds.has(threadId)) await this.resume(threadId, held, options.beforeResume);
     await options.beforeStart?.();
+    // thread/resume has no effort field, and an explicit model on it resets the effort upstream,
+    // so the first turn started after a resume sends the thread's last effort back
+    const effort = options.effort ?? (held?.restoreEffort ? held.effort : undefined);
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const declinedRequests: string[] = [];
     this.activeDeclines.set(threadId, declinedRequests);
@@ -364,7 +442,7 @@ export class TurnRunner {
             threadId,
             input: [{ type: "text", text: prompt }],
             ...(options.model !== undefined ? { model: options.model } : {}),
-            ...(options.effort !== undefined ? { effort: options.effort } : {}),
+            ...(effort !== undefined ? { effort } : {}),
           },
           // onSettled, NOT .then(): it runs synchronously the instant turn/start's response is
           // parsed, before any microtask. a stdout chunk (or run of chunks processed before the
@@ -376,6 +454,10 @@ export class TurnRunner {
           // event. setting turnId here closes that gap.
           (result) => {
             turnId = result.turn.id;
+            this.resumable.add(threadId);
+            if (held !== undefined && options.model !== undefined) held.model = options.model;
+            if (held !== undefined && effort !== undefined) held.effort = effort;
+            if (held !== undefined) held.restoreEffort = false;
             timeoutHandle = setTimeout(() => {
               const interruptTurnId = turnId as string;
               void this.client.request(CLIENT_REQUESTS.turnInterrupt, { threadId, turnId: interruptTurnId }).catch(() => {

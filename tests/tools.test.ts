@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -366,7 +366,15 @@ describe("codex-reply tool", () => {
       const runner = await makeRunner("effort-validation");
       const tool = createCodexReplyTool(runner, await deps(...REPLY_THREADS));
       const client = clients[clients.length - 1];
-      const echo = waitForNotification(client, "test/echo") as Promise<{ receivedTurnStart: Record<string, unknown> }>;
+      // the resume is echoed too; wait for the turn's echo
+      const echo = new Promise<{ receivedTurnStart: Record<string, unknown> }>((resolve) => {
+        const off = client.on("test/echo", (params) => {
+          const p = params as { receivedTurnStart?: Record<string, unknown> };
+          if (p.receivedTurnStart === undefined) return;
+          off();
+          resolve({ receivedTurnStart: p.receivedTurnStart });
+        });
+      });
 
       const result = await tool.handler({ ...defaultReplyInput, threadId: "old-thread", ...input }, asExtra(fakeExtra()));
       const { receivedTurnStart } = await echo;
@@ -440,10 +448,11 @@ describe("effort validation", () => {
   // codex stores whatever effort it's given without checking, then every later turn on that
   // thread fails at the model API until a valid value is sent (confirmed live on 0.160.0 with
   // "turbo"). so an effort the target model doesn't advertise is rejected before anything is sent.
-  function turnStartSent(scenarioClient: AppServerClient): { sent: boolean } {
-    const state = { sent: false };
-    scenarioClient.on("test/echo", () => {
-      state.sent = true;
+  function turnStartSent(scenarioClient: AppServerClient): { sent: boolean; resumed: boolean } {
+    const state = { sent: false, resumed: false };
+    scenarioClient.on("test/echo", (params) => {
+      if ((params as { receivedResume?: unknown }).receivedResume !== undefined) state.resumed = true;
+      else state.sent = true;
     });
     return state;
   }
@@ -477,7 +486,8 @@ describe("effort validation", () => {
   });
 
   it("codex-reply: checks effort against an explicit model override", async () => {
-    const runner = await makeRunner("effort-validation");
+    const logFile = join(mkdtempSync(join(tmpdir(), "tools-effort-")), "app-server.log");
+    const runner = await makeRunner("effort-validation", { FAKE_LOG: logFile });
     const turn = turnStartSent(clients[clients.length - 1]);
     const tool = createCodexReplyTool(runner, await deps(...REPLY_THREADS));
 
@@ -489,7 +499,11 @@ describe("effort validation", () => {
     expect(result.isError).toBe(true);
     expect((result.content[0] as { text: string }).text).toContain("max");
     expect(turn.sent).toBe(false);
-    expect(result.structuredContent).toMatchObject({ threadId: "old" });
+    // the check runs after the resume, so a refused reply releases the thread it loaded (issue #3)
+    expect(turn.resumed).toBe(true);
+    await vi.waitFor(() => expect(readFileSync(logFile, "utf8")).toContain("thread/unsubscribe"));
+    // the error stays visible to a caller that reads only structuredContent
+    expect(result.structuredContent).toMatchObject({ threadId: "old", content: (result.content[0] as { text: string }).text });
   });
 
   it("codex-reply: checks effort against the thread's current model when no model is given", async () => {

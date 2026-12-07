@@ -7,6 +7,9 @@ export const CLIENT_REQUESTS = {
   initialize: "initialize",
   threadStart: "thread/start",
   threadResume: "thread/resume",
+  // sent once a thread's last queued turn settles, so app-server unloads the idle thread and
+  // stops its MCP servers (repo issue #3)
+  threadUnsubscribe: "thread/unsubscribe",
   turnStart: "turn/start",
   turnInterrupt: "turn/interrupt",
   // used only to validate a requested reasoning effort before it's sent (see
