@@ -1,0 +1,47 @@
+[0.5s] app-server pid 298555 3 descendants (0 zombie)
+[0.6s] B started 01a25029-93c9-7663-8c60-c00660f7e748
+[0.6s] notify thread/started {"thread":{"id":"01a25029-93c9-7663-8c60-c00660f7e748","environments":[{"environmentId":"local","cwd":"<probe-cwd>","runtimeWorkspaceRoots":["/tmp/claude-1000/
+[1.0s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"active","activeFlags":[]}}
+[4.9s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"idle"}}
+[4.9s] B turn 1 -> {"status":"completed","text":"ALPHA"}
+[9.9s] B before unsub 7 descendants (0 zombie)
+[9.9s] B unsubscribe -> {"status":"unsubscribed"}
+[39.9s] B at 30s 7 descendants (0 zombie)
+[39.9s] B resume at 30s -> {"id":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"idle"}}
+[55.0s] B after resume 7 descendants (0 zombie)
+[70.0s] B after resume 7 descendants (0 zombie)
+[85.0s] B after resume 7 descendants (0 zombie)
+[100.0s] B after resume 7 descendants (0 zombie)
+[115.0s] B after resume 7 descendants (0 zombie)
+[130.1s] B after resume 7 descendants (0 zombie)
+[130.1s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"active","activeFlags":[]}}
+[432.8s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"idle"}}
+[432.8s] B turn 2 -> {"status":"completed","text":"BRAVO"}
+[432.8s] B unsubscribe again -> {"status":"unsubscribed"}
+[442.9s] B after 2nd unsub 7 descendants (0 zombie)
+[452.9s] B after 2nd unsub 7 descendants (0 zombie)
+[462.9s] B after 2nd unsub 7 descendants (0 zombie)
+[472.9s] B after 2nd unsub 7 descendants (0 zombie)
+[482.9s] B after 2nd unsub 7 descendants (0 zombie)
+[493.0s] B after 2nd unsub 3 descendants (3 zombie)
+[494.9s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"notLoaded"}}
+[494.9s] notify thread/closed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748"}
+[503.0s] B after 2nd unsub 0 descendants (0 zombie)
+[513.0s] B after 2nd unsub 0 descendants (0 zombie)
+[513.0s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"idle"}}
+[513.0s] B resume after unload -> {"id":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"idle"}}
+[523.1s] B after cold resume 1 descendants (0 zombie)
+[523.1s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"active","activeFlags":[]}}
+[524.8s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"idle"}}
+[524.8s] B turn 3 (cold) -> {"status":"completed","text":"ALPHA"}
+[524.8s] B unsubscribe 3 -> {"status":"unsubscribed"}
+[534.9s] B after 3rd unsub 1 descendants (0 zombie)
+[544.9s] B after 3rd unsub 1 descendants (0 zombie)
+[554.9s] B after 3rd unsub 1 descendants (0 zombie)
+[564.9s] B after 3rd unsub 1 descendants (0 zombie)
+[574.9s] B after 3rd unsub 1 descendants (0 zombie)
+[584.9s] B after 3rd unsub 2 descendants (2 zombie)
+[586.9s] notify thread/status/changed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748","status":{"type":"notLoaded"}}
+[586.9s] notify thread/closed {"threadId":"01a25029-93c9-7663-8c60-c00660f7e748"}
+[595.0s] B after 3rd unsub 0 descendants (0 zombie)
+[605.0s] B after 3rd unsub 0 descendants (0 zombie)

@@ -1,0 +1,40 @@
+[0.6s] app-server pid 296679 3 descendants (0 zombie)
+[0.7s] A started 01a25024-a0ce-7273-9480-70d27578e95a
+[0.7s] notify thread/started {"thread":{"id":"01a25024-a0ce-7273-9480-70d27578e95a","environments":[{"environmentId":"local","cwd":"<probe-cwd>","runtimeWorkspaceRoots":["/tmp/claude-1000/
+[5.7s] A idle 7 descendants (0 zombie)
+[10.7s] A idle 7 descendants (0 zombie)
+[15.7s] A idle 7 descendants (0 zombie)
+[15.7s] A unsubscribe -> {"status":"unsubscribed"}
+[25.8s] A after unsub 7 descendants (0 zombie)
+[35.8s] A after unsub 7 descendants (0 zombie)
+[45.8s] A after unsub 7 descendants (0 zombie)
+[55.8s] A after unsub 7 descendants (0 zombie)
+[65.8s] A after unsub 7 descendants (0 zombie)
+[75.9s] A after unsub 3 descendants (3 zombie)
+[78.0s] notify thread/status/changed {"threadId":"01a25024-a0ce-7273-9480-70d27578e95a","status":{"type":"notLoaded"}}
+[78.0s] notify thread/closed {"threadId":"01a25024-a0ce-7273-9480-70d27578e95a"}
+[85.9s] A after unsub 0 descendants (0 zombie)
+[95.9s] A after unsub 0 descendants (0 zombie)
+[105.9s] A after unsub 0 descendants (0 zombie)
+[105.9s] A second unsubscribe -> {"status":"notLoaded"}
+[106.0s] notify thread/started {"thread":{"id":"01a25026-3c4f-7cd2-bb1f-30107e24ad49","environments":[{"environmentId":"local","cwd":"<probe-cwd>","runtimeWorkspaceRoots":["/tmp/claude-1000/
+[116.0s] B started 01a25026-3c4f-7cd2-bb1f-30107e24ad49 1 descendants (0 zombie) baseline before B: 0 descendants (0 zombie)
+[116.0s] B unsubscribe -> {"status":"unsubscribed"}
+[146.0s] B resume at 30s -> "ERR no rollout found for thread id 01a25026-3c4f-7cd2-bb1f-30107e24ad49"
+[161.0s] B after resume 1 descendants (0 zombie)
+[176.1s] B after resume 1 descendants (1 zombie)
+[178.0s] notify thread/status/changed {"threadId":"01a25026-3c4f-7cd2-bb1f-30107e24ad49","status":{"type":"notLoaded"}}
+[178.0s] notify thread/closed {"threadId":"01a25026-3c4f-7cd2-bb1f-30107e24ad49"}
+[191.1s] B after resume 0 descendants (0 zombie)
+[206.1s] B after resume 0 descendants (0 zombie)
+[221.2s] B after resume 0 descendants (0 zombie)
+[221.2s] B unsubscribe again -> {"status":"notLoaded"}
+[231.2s] B after 2nd unsub 0 descendants (0 zombie)
+[241.2s] B after 2nd unsub 0 descendants (0 zombie)
+[251.2s] B after 2nd unsub 0 descendants (0 zombie)
+[261.3s] B after 2nd unsub 0 descendants (0 zombie)
+[271.3s] B after 2nd unsub 0 descendants (0 zombie)
+[281.3s] B after 2nd unsub 0 descendants (0 zombie)
+[291.3s] B after 2nd unsub 0 descendants (0 zombie)
+[301.3s] B after 2nd unsub 0 descendants (0 zombie)
+[301.5s] B resume after unload -> "ERR no rollout found for thread id 01a25026-3c4f-7cd2-bb1f-30107e24ad49"
