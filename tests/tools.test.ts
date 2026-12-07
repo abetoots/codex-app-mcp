@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppServerClient } from "../src/app-server-client.js";
 import { BindingStore } from "../src/thread-binding.js";
 import { TurnRunner } from "../src/turn-runner.js";
-import { createCodexTool, createCodexReplyTool, type BindingDeps, type TurnRunnerLike } from "../src/tools.js";
+import { createCodexTool, createCodexReplyTool, PARTIAL_ANSWER_NOTE, type BindingDeps, type TurnRunnerLike } from "../src/tools.js";
 
 const fakeServerPath = fileURLToPath(new URL("./fake-app-server.mjs", import.meta.url));
 
@@ -142,6 +142,30 @@ describe("codex tool", () => {
     });
     // structuredContent must explain the failure, not just report status:"completed" bare
     expect(typeof (result.structuredContent as { errorText?: unknown }).errorText).toBe("string");
+  });
+
+  it("a turn with only commentary is an empty completion, not progress text passed off as the answer", async () => {
+    const runner = await makeRunner("scripted-items", { FAKE_ITEMS: JSON.stringify([{ phase: "commentary", text: "Checking now" }]) });
+    const tool = createCodexTool(runner, await deps());
+
+    const result = await tool.handler(defaultCodexInput, asExtra(fakeExtra()));
+
+    expect(result.isError).toBe(true);
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).not.toContain("Checking now");
+    expect(text).toMatch(/no text response/);
+  });
+
+  it("a partial answer with no final is returned with a note saying so, not as an error", async () => {
+    const runner = await makeRunner("scripted-items", { FAKE_ITEMS: JSON.stringify([{ phase: "partial_answer", text: "maybe 42" }]) });
+    const tool = createCodexTool(runner, await deps());
+
+    const result = await tool.handler(defaultCodexInput, asExtra(fakeExtra()));
+
+    expect(result.isError).toBeFalsy();
+    const text = (result.content[0] as { text: string }).text;
+    expect(text.endsWith(`${PARTIAL_ANSWER_NOTE}\n\nmaybe 42`)).toBe(true);
+    expect(result.structuredContent).toMatchObject({ content: text, status: "completed" });
   });
 
   it("surfaces the real upstream reason (not the generic guess) when app-server sent one", async () => {

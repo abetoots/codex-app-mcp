@@ -97,6 +97,54 @@ describe("final-answer selection", () => {
     expect(result.status).toBe("completed");
     expect(result.text).toBe("draft1\n\ndraft2");
   });
+
+  type Item = { text: string; phase?: string };
+  const final = (text: string): Item => ({ phase: "final_answer", text });
+  const partial = (text: string): Item => ({ phase: "partial_answer", text });
+  const commentary = (text: string): Item => ({ phase: "commentary", text });
+  const unphased = (text: string): Item => ({ text });
+
+  it.each<[string, Item[], string, boolean]>([
+    ["no messages", [], "", false],
+    ["two real finals: the last one wins", [final("first"), final("second")], "second", false],
+    ["a real final then an empty final (upstream #57518)", [final("answer"), final("")], "answer", false],
+    ["a real final then a whitespace-only final", [final("answer"), final(" \n ")], "answer", false],
+    ["a final's own whitespace kept as sent", [final("  answer \n")], "  answer \n", false],
+    ["an unphased draft then a final", [unphased("draft"), final("answer")], "answer", false],
+    ["commentary only", [commentary("Checking now")], "", false],
+    ["commentary then an unphased message", [commentary("Checking now"), unphased("answer")], "answer", false],
+    ["only whitespace-only finals", [final("  ")], "", false],
+    ["unphased messages, whitespace-only ones skipped", [unphased("a"), unphased(" "), unphased("b")], "a\n\nb", false],
+    ["a partial answer only", [partial("maybe")], "maybe", true],
+    ["commentary then two partial answers", [commentary("Checking"), partial("p1"), partial("p2")], "p1\n\np2", true],
+    ["a partial answer then a final", [partial("maybe"), final("answer")], "answer", false],
+    ["an empty final then a partial answer", [final(""), partial("maybe")], "maybe", true],
+    [
+      "omitted and null phases count as unknown, joined with partial answers in arrival order",
+      [unphased("a"), { phase: null as unknown as string, text: "b" }, commentary("skip"), partial("c")],
+      "a\n\nb\n\nc",
+      true,
+    ],
+  ])("%s", async (_label, items, text, isPartial) => {
+    const runner = await makeRunner("scripted-items", { FAKE_ITEMS: JSON.stringify(items) });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const result = await runner.runTurn(threadId, "hi");
+
+    expect(result.status).toBe("completed");
+    expect(result.text).toBe(text);
+    expect(result.partial === true).toBe(isPartial);
+  });
+
+  it("an interrupted turn keeps its partial answer text, flagged partial, and drops commentary", async () => {
+    const items = [commentary("Checking"), partial("half done")];
+    const runner = await makeRunner("scripted-items", { FAKE_ITEMS: JSON.stringify(items), FAKE_TURN_STATUS: "interrupted" });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const result = await runner.runTurn(threadId, "hi");
+
+    expect(result).toMatchObject({ status: "interrupted", text: "half done", partial: true });
+  });
 });
 
 describe("approval/permission/user-input/elicitation table", () => {

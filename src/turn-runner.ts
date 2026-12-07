@@ -53,6 +53,8 @@ export interface TurnResult {
   turnId: string;
   status: "completed" | "failed" | "interrupted";
   text: string;
+  // true when the text is partial-answer output Codex never followed with a final answer
+  partial?: true;
   errorText?: string;
   declinedRequests: string[];
   // every `error` notification app-server sent during this turn, in arrival order. always
@@ -74,7 +76,8 @@ export interface TurnRunnerOptions {
 
 interface AgentMessage {
   text: string;
-  isFinal: boolean;
+  // app-server's MessagePhase; null or absent means unknown (legacy models)
+  phase?: string | null;
 }
 
 interface CompletedTurn {
@@ -83,15 +86,18 @@ interface CompletedTurn {
   error?: { message: string } | null;
 }
 
-// picks the text a caller should see for a turn: the last agentMessage item whose
-// phase is "final_answer", or -- when none carried that phase -- every agentMessage
-// item's text joined by a blank line.
-function selectFinalText(messages: AgentMessage[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message.isFinal) return message.text;
-  }
-  return messages.map((message) => message.text).join("\n\n");
+// picks the text a caller should see for a turn: the last final_answer with any non-whitespace
+// text, as sent (a trailing empty final must not erase a real one, upstream #57518). failing
+// that, the non-empty unphased and partial_answer messages joined, flagged partial when any is a
+// partial_answer. commentary is progress narration, never the answer: a turn with nothing else
+// yields "", which the tools report as an empty completion.
+function selectFinalText(messages: AgentMessage[]): { text: string; partial?: true } {
+  const hasText = (message: AgentMessage): boolean => message.text.trim() !== "";
+  const finals = messages.filter((m) => m.phase === "final_answer" && hasText(m));
+  if (finals.length > 0) return { text: finals[finals.length - 1].text };
+  const answer = messages.filter((m) => (m.phase == null || m.phase === "partial_answer") && hasText(m));
+  const text = answer.map((m) => m.text).join("\n\n");
+  return answer.some((m) => m.phase === "partial_answer") ? { text, partial: true } : { text };
 }
 
 // both extractors also reject any event whose turnId doesn't match the turn currently in
@@ -108,7 +114,7 @@ function extractAgentMessage(params: unknown, threadId: string, turnId: string |
   if (p?.turnId !== turnId) return undefined;
   const item = p.item;
   if (!item || item.type !== "agentMessage" || typeof item.text !== "string") return undefined;
-  return { text: item.text, isFinal: item.phase === "final_answer" };
+  return { text: item.text, phase: item.phase };
 }
 
 function extractCompletedTurn(params: unknown, threadId: string, turnId: string | undefined): CompletedTurn | undefined {
@@ -413,7 +419,7 @@ export class TurnRunner {
             threadId,
             turnId: turn.id,
             status,
-            text: selectFinalText(messages),
+            ...selectFinalText(messages),
             declinedRequests,
             upstreamErrors,
           });
@@ -467,7 +473,7 @@ export class TurnRunner {
                 threadId,
                 turnId: interruptTurnId,
                 status: "interrupted",
-                text: selectFinalText(messages),
+                ...selectFinalText(messages),
                 declinedRequests,
                 upstreamErrors,
               });

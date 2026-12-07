@@ -283,6 +283,24 @@ const scenarios = {
     ]);
   },
 
+  // one turn whose agentMessage items are $FAKE_ITEMS, a json list of `{text, phase?}`;
+  // $FAKE_TURN_STATUS=interrupted ends it interrupted instead of completed
+  async "scripted-items"() {
+    await runHandshakeAndThreadStart();
+
+    const turnStart = await expect("turn/start");
+    const threadId = turnStart.params.threadId;
+    const turnId = "u1";
+    replyResult(turnStart, { turn: { id: turnId } });
+    send({ method: "turn/started", params: threadStartedItem(threadId, turnId) });
+    const items = JSON.parse(process.env.FAKE_ITEMS);
+    if (process.env.FAKE_TURN_STATUS !== "interrupted") return finishTurn(threadId, turnId, items);
+    items.forEach((item, index) => {
+      send({ method: "item/completed", params: { threadId, turnId, item: { id: `item-${index + 1}`, type: "agentMessage", ...item } } });
+    });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted" } } });
+  },
+
   async "two-messages-no-final"() {
     await runHandshakeAndThreadStart();
 

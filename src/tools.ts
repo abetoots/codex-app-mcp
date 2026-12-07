@@ -138,6 +138,8 @@ const EMPTY_COMPLETION_TEXT =
   "degraded app-server session (e.g. after a prior usage-limit error) rather than a genuine " +
   "empty answer. Retry, or start a fresh `codex` thread instead of continuing this one.";
 
+export const PARTIAL_ANSWER_NOTE = "Codex returned partial-answer text and no final answer, so it may be incomplete.";
+
 function isEmptyCompletion(turnResult: TurnResult): boolean {
   return turnResult.status === "completed" && turnResult.text.trim() === "";
 }
@@ -164,6 +166,7 @@ const APPROVAL_POLICY_MAP = {
 // compact-prompt); when the turn didn't complete, the error text is appended too.
 function buildContentText(turnResult: TurnResult, notes: string[]): string {
   const parts = [...notes];
+  if (turnResult.partial) parts.push(PARTIAL_ANSWER_NOTE);
   if (turnResult.status === "completed") {
     parts.push(isEmptyCompletion(turnResult) ? emptyCompletionText(turnResult) : turnResult.text);
   } else {
