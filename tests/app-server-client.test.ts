@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppServerClient, AppServerExited, AppServerRpcError } from "../src/app-server-client.js";
 import { CLIENT_REQUESTS, SERVER_NOTIFICATIONS, SERVER_REQUESTS } from "../src/protocol.js";
@@ -152,6 +152,50 @@ describe("AppServerClient", () => {
 
     const err = await exited;
     expect(err).toBeInstanceOf(AppServerExited);
+  });
+
+  // issue #2, second path: a child that stops reading (e.g. it is exiting) makes our next write
+  // fail with EPIPE on its stdin, an 'error' event that used to go unhandled and exit node
+  it("a write to a child that closed its stdin rejects pending requests, stops the child, and doesn't crash", async () => {
+    // reads initialize, closes its stdin, says so, then stays alive until killed. a shell, not
+    // node: a node child that closes fd 0 under libuv stops dying on SIGTERM
+    const script = `read -r line; exec 0<&-; echo '{"jsonrpc":"2.0","method":"test/stdinClosed","params":{"pid":'$$'}}'; exec sleep 30`;
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", script] });
+    clients.push(client);
+    const closed = waitForNotification(client, "test/stdinClosed") as Promise<{ pid: number }>;
+    const init = client.initialize();
+    init.catch(() => undefined);
+    const { pid } = await closed;
+
+    client.notify("initialized");
+
+    await expect(init).rejects.toBeInstanceOf(AppServerExited);
+    const isAlive = (): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    await vi.waitFor(() => expect(isAlive()).toBe(false), { timeout: 2000 });
+  });
+
+  it("a broken stdin rejects pending requests at once, even from a child that ignores SIGTERM", async () => {
+    // as above, but the child ignores SIGTERM and lives 3 s: only the EPIPE can end the wait
+    const script = `trap '' TERM; read -r line; exec 0<&-; echo '{"jsonrpc":"2.0","method":"test/stdinClosed","params":{}}'; exec sleep 3`;
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", script] });
+    clients.push(client);
+    const closed = waitForNotification(client, "test/stdinClosed");
+    const init = client.initialize();
+    init.catch(() => undefined);
+    await closed;
+    const started = Date.now();
+
+    client.notify("initialized");
+
+    await expect(init).rejects.toBeInstanceOf(AppServerExited);
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 
   it("queues requests issued before initialize() resolves and resolves them after the handshake", async () => {

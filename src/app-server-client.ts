@@ -101,6 +101,13 @@ export class AppServerClient {
     });
     this.child.on("exit", (code, signal) => this.onChildDown(new AppServerExited(code, signal)));
     this.child.on("error", () => this.onChildDown(new AppServerExited(null, null)));
+    // a child that stops reading (e.g. it is exiting) fails our next write with EPIPE here;
+    // unhandled, that 'error' event would exit node (issue #2). a child we can't write to is
+    // useless, so stop it rather than leave it running once the next call spawns another
+    this.child.stdin.on("error", () => {
+      this.onChildDown(new AppServerExited(null, null));
+      this.child.kill();
+    });
   }
 
   // sends `initialize`, awaits its result, then sends `initialized`. requests

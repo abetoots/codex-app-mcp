@@ -84,6 +84,41 @@ describe("createLazyTurnRunner", () => {
     expect(spawnCount).toBe(2);
   });
 
+  // issue #2: a rejected spawn used to leave an unhandled rejection behind, which exits node
+  it("a spawn whose initialize() fails rejects its calls without an unhandled rejection, and the next call respawns", async () => {
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown): void => void unhandled.push(reason);
+    process.on("unhandledRejection", record);
+    try {
+      let spawnCount = 0;
+      const lazy = createLazyTurnRunner({
+        createClient: () => {
+          spawnCount++;
+          // the first child can't even start, as when the codex binary is mid-reinstall
+          if (spawnCount === 1) {
+            const broken = new AppServerClient({ command: "/nonexistent/codex-app-mcp-test-binary" });
+            clients.push(broken);
+            return broken;
+          }
+          return makeClient("happy");
+        },
+      });
+
+      const both = await Promise.allSettled([lazy.startThread(readOnlySettings), lazy.startThread(readOnlySettings)]);
+      expect(both.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+      expect(both.map((r) => (r as PromiseRejectedResult).reason.name)).toEqual(["AppServerExited", "AppServerExited"]);
+      expect(spawnCount).toBe(1);
+      // one macrotask turn is enough for node to report a stray rejection
+      await new Promise((r) => setImmediate(r));
+      expect(unhandled).toEqual([]);
+
+      await expect(lazy.startThread(readOnlySettings)).resolves.toEqual({ threadId: "t1" });
+      expect(spawnCount).toBe(2);
+    } finally {
+      process.off("unhandledRejection", record);
+    }
+  });
+
   it("passes the stored settings, model included, through to thread/resume, and beforeStart to the turn", async () => {
     const logFile = join(mkdtempSync(join(tmpdir(), "index-test-")), "app-server.log");
     const lazy = createLazyTurnRunner({ createClient: () => makeClient("binding-log", { FAKE_LOG: logFile }) });

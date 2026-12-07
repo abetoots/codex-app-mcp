@@ -47,9 +47,12 @@ export function createLazyTurnRunner(options: LazyTurnRunnerOptions): TurnRunner
       return next;
     })();
     spawning = promise;
-    void promise.finally(() => {
+    // then(clear, clear), not finally(): finally's derived promise would re-reject unhandled and
+    // exit node on a failed spawn (issue #2); the caller still gets the rejection from `promise`
+    const clear = (): void => {
       if (spawning === promise) spawning = undefined;
-    });
+    };
+    void promise.then(clear, clear);
     return promise;
   }
 
