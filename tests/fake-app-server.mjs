@@ -655,11 +655,9 @@ const scenarios = {
     replyError(turnStart, { code: -32000, message: "turn start failed" });
   },
 
-  // reproduces the timeout->stale-event race: turn A times out client-side (which fires
-  // turn/interrupt but doesn't wait for the app-server to actually stop the turn), a second
-  // turn B starts on the SAME threadId, and only then does A's late item/completed +
-  // turn/completed arrive on the wire, carrying A's turnId. TurnRunner must correlate by
-  // turnId (not just threadId) so B's listeners ignore A's stale events entirely.
+  // turn A times out client-side, which interrupts it; A's late error, item/completed and
+  // turn/completed arrive after the interrupt. turn B, queued on the SAME threadId, waits for A
+  // to end (owner decision 2026-12-08), and none of A's events may reach B's result.
   async "stale-turn-after-timeout"() {
     await runHandshakeAndThreadStart();
 
@@ -673,21 +671,7 @@ const scenarios = {
     const interrupt = await expect("turn/interrupt");
     replyResult(interrupt, {});
 
-    // A's synthesized interrupt released the thread, so B resumes it before its turn/start
-    const resume = await expect("thread/resume");
-    replyResult(resume, { thread: { id: threadId } });
-
-    // turn B starts on the same threadId once A's synthesized interrupt unblocks the lock
-    const turnStartB = await expect("turn/start");
-    const turnIdB = "uB";
-    replyResult(turnStartB, { turn: { id: turnIdB } });
-    send({ method: "turn/started", params: threadStartedItem(threadId, turnIdB) });
-
-    // A's late events arrive only now, after B's turnId is already known client-side --
-    // these must be ignored, not mistaken for B's own completion. includes a stale error
-    // notification alongside the stale item/completed: like message/completion correlation,
-    // an error notification must be turnId-scoped too, or A's error would wrongly show up in
-    // B's upstreamErrors.
+    // A's late events, ending with its turn/completed
     send({
       method: "error",
       params: {
@@ -707,6 +691,11 @@ const scenarios = {
     });
     send({ method: "turn/completed", params: { threadId, turn: { id: turnIdA, status: "completed", items: [] } } });
 
+    // B, held until A ended, runs on the still-loaded thread: no resume
+    const turnStartB = await expect("turn/start");
+    const turnIdB = "uB";
+    replyResult(turnStartB, { turn: { id: turnIdB } });
+    send({ method: "turn/started", params: threadStartedItem(threadId, turnIdB) });
     await finishTurn(threadId, turnIdB, [{ phase: "final_answer", text: "real-B" }]);
   },
 

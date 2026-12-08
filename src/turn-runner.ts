@@ -182,9 +182,10 @@ export class TurnRunner {
   // one queued promise per threadId, so a second runTurn() on the same thread waits for the
   // first to settle; different threads get independent queues and run concurrently.
   private readonly threadLocks = new Map<string, Promise<unknown>>();
-  // a turn/start still awaiting its acknowledgement, per thread. a turn that timed out before
-  // it was acknowledged leaves its entry here, and the thread's queue waits on it, so a late
-  // acknowledgement can't start a turn that overlaps the next one (owner decision 2026-12-07)
+  // a turn/start still awaiting its acknowledgement, or a turn stopped locally that hasn't ended
+  // yet, per thread. the thread's queue waits on it, so the next turn can't overlap the stopped
+  // one (owner decisions 2026-12-07 for a late acknowledgement, 2026-12-08 for an acknowledged
+  // turn stopped by its deadline or a cancel)
   private readonly pendingStarts = new Map<string, Promise<unknown>>();
   // declinedRequests list for whichever turn is currently active on a given threadId, so the
   // single onServerRequest dispatcher below knows where to record a decline.
@@ -475,9 +476,13 @@ export class TurnRunner {
       // interrupted once it has an id; with no id yet, the result has none either, and a late
       // acknowledgement is interrupted then (see stopLateTurn)
       const stop = (errorText?: string): void => {
+        // an acknowledged turn: interrupt it, and hold the thread until it has ended. set before
+        // finish(), as the queue reads pendingStarts once this call settles
         if (turnId !== undefined) {
-          void this.client.request(CLIENT_REQUESTS.turnInterrupt, { threadId, turnId }).catch(() => {
-            // best effort -- we're synthesizing the result below regardless
+          const ended = this.stopLateTurn(threadId, turnId);
+          this.pendingStarts.set(threadId, ended);
+          void ended.then(() => {
+            if (this.pendingStarts.get(threadId) === ended) this.pendingStarts.delete(threadId);
           });
         }
         finish({

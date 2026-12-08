@@ -477,7 +477,7 @@ describe("per-thread serialization", () => {
 });
 
 describe("turnId correlation across a timed-out turn and its successor", () => {
-  it("ignores a stale item/completed and turn/completed from a timed-out prior turn on the same thread", async () => {
+  it("a turn queued behind a timed-out one waits for it to end, and gets none of its late events", async () => {
     const runner = await makeRunner("stale-turn-after-timeout");
     const { threadId } = await runner.startThread(readOnlySettings);
 
@@ -862,6 +862,8 @@ describe("thread release", () => {
     const { threadId } = await runner.startThread(settings);
 
     expect((await runner.runTurn(threadId, "hold", { timeoutMs: 50 })).status).toBe("interrupted");
+    // released once the interrupted turn has actually ended
+    writeFileSync(`${logFile}.release`, "");
     await untilUnsubscribed(logFile, threadId);
   });
 
@@ -1100,6 +1102,25 @@ describe("an unacknowledged turn/start", () => {
       "test/turnEnded",
       "turn/start a2",
     ]);
+  });
+
+  it.each([
+    ["its deadline", { timeoutMs: 100 }],
+    ["a cancel", { cancelAfterMs: 100 }],
+  ])("an acknowledged turn stopped by %s holds its thread until it has ended", async (_how, how) => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    writeFileSync(`${logFile}.ack`, "");
+    const cancel = new AbortController();
+    if ("cancelAfterMs" in how) setTimeout(() => cancel.abort(), how.cancelAfterMs);
+
+    const stopped = await withTimeout(runner.runTurn(threadId, "noack-run", { timeoutMs: "timeoutMs" in how ? how.timeoutMs : 5000, signal: cancel.signal }), 2000, "stopped");
+    const queued = runner.runTurn(threadId, "a2");
+
+    expect(stopped).toMatchObject({ status: "interrupted", turnId: "u1" });
+    expect((await withTimeout(queued, 3000, "a2")).text).toBe("a2");
+    expect(onThread(logFile, threadId).filter((m) => m !== "thread/unsubscribe")).toEqual(["turn/start noack-run", "turn/interrupt", "test/turnEnded", "turn/start a2"]);
   });
 
   it("another turn on the held thread ending doesn't free the hold", async () => {

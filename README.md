@@ -92,9 +92,10 @@ effort and instructions, including any a reply switched to.
 **`timeout-seconds` counts from when the turn is sent.** A turn app-server
 hasn't even acknowledged by then comes back as `interrupted` with an empty
 `turnId` and no answer text, even if Codex had started answering: the server
-can't tell which turn that text belonged to. If the acknowledgement arrives later, the server interrupts that turn
-at once, and later replies on the same thread wait until it has ended (or
-app-server has exited). If app-server's stdout closes, or a write to its stdin
+can't tell which turn that text belonged to. If the acknowledgement arrives
+later, the server interrupts that turn at once. Either way, a turn stopped by
+its timeout or by a cancel holds its thread: later replies on it wait until
+app-server reports the turn ended (or app-server has exited). If app-server's stdout closes, or a write to its stdin
 fails, the server stops it; a call made meanwhile waits for it to exit, then
 starts a fresh one. An app-server that stays up but stops answering is not
 detected: a turn on it ends at its `timeout-seconds`, other calls wait.
@@ -152,7 +153,7 @@ To check which version a running server is on, look at its stderr: it logs
 
 ## Testing
 
-- `npm test` runs 255 offline tests, most of them against
+- `npm test` runs 257 offline tests, most of them against
   `tests/fake-app-server.mjs`, a scripted stand-in for `codex app-server`; the
   three live smoke tests below are skipped unless `CODEX_LIVE=1`. Fast, no
   network, no auth needed — this is what CI/every commit should run.
