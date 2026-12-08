@@ -43,6 +43,9 @@ export interface RunTurnOptions {
   // another process), so a check made before the queue wait gates the resume too. a throw ends
   // the call without resuming.
   beforeResume?: () => Promise<void>;
+  // the caller's cancellation: aborted before its turn starts, the call sends nothing more and
+  // rejects; aborted while the turn runs, the turn is interrupted as the deadline would
+  signal?: AbortSignal;
 }
 
 export interface TurnResult {
@@ -367,9 +370,16 @@ export class TurnRunner {
   private async runTurnOnce(threadId: string, prompt: string, options: RunTurnOptions): Promise<TurnResult> {
     // a thread from another process, or one released since its last turn: resume it first, so
     // beforeStart's checks run after any wait on the resume
+    // a call its caller cancelled while it waited (in the queue, behind a held turn, or on a
+    // resume or check) sends nothing more
+    const ensureLive = (): void => {
+      if (options.signal?.aborted) throw new Error("cancelled by the caller");
+    };
+    ensureLive();
     const held = this.threadSettings.get(threadId);
     if (held !== undefined && !this.knownThreadIds.has(threadId)) await this.resume(threadId, held, options.beforeResume);
     await options.beforeStart?.();
+    ensureLive();
     const effort = options.effort;
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const declinedRequests: string[] = [];
@@ -449,9 +459,10 @@ export class TurnRunner {
 
       disposers.push(this.client.onExit((err: AppServerExited) => fail(err)));
 
-      // the deadline runs from the send, so an app-server that never acknowledges turn/start
-      // can't hang the call; with no turn id yet, the result has none either
-      timeoutHandle = setTimeout(() => {
+      // ends the call before its turn has: at the deadline, or when the caller cancels. the turn is
+      // interrupted once it has an id; with no id yet, the result has none either, and a late
+      // acknowledgement is interrupted then (see stopLateTurn)
+      const stop = (errorText?: string): void => {
         if (turnId !== undefined) {
           void this.client.request(CLIENT_REQUESTS.turnInterrupt, { threadId, turnId }).catch(() => {
             // best effort -- we're synthesizing the result below regardless
@@ -462,10 +473,17 @@ export class TurnRunner {
           turnId: turnId ?? "",
           status: "interrupted",
           ...selectFinalText(messages),
+          ...(errorText !== undefined ? { errorText } : {}),
           declinedRequests,
           upstreamErrors,
         });
-      }, timeoutMs);
+      };
+      // the deadline runs from the send, so an app-server that never acknowledges turn/start
+      // can't hang the call
+      timeoutHandle = setTimeout(() => stop(), timeoutMs);
+      const onAbort = (): void => stop("turn was cancelled by the caller");
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      disposers.push(() => options.signal?.removeEventListener("abort", onAbort));
 
       let lateTurnEnded: Promise<void> | undefined;
       // a turn can end before its turn/start reply arrives (upstream openai/codex#44400); a late

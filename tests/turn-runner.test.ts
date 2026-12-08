@@ -149,6 +149,96 @@ describe("final-answer selection", () => {
   });
 });
 
+// a cancelled MCP request (its extra.signal) must not leave work running for a caller that has
+// moved on: cancelled before its turn starts, the turn is never sent; cancelled while running, it
+// is interrupted as the deadline would
+describe("a cancelled turn", () => {
+  type Line = { method: string; params: Record<string, any>; seq: number };
+  const newLog = (): string => join(mkdtempSync(join(tmpdir(), "turn-runner-cancel-")), "app-server.log");
+  const logged = (logFile: string): Line[] =>
+    existsSync(logFile)
+      ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line).filter((l) => l.seq !== undefined).sort((x, y) => x.seq - y.seq)
+      : [];
+  const prompts = (logFile: string): string[] => logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.input[0].text);
+
+  it("cancelled while queued behind another turn, is never sent", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    const first = runner.runTurn(threadId, "slow a");
+    const cancel = new AbortController();
+    const queued = runner.runTurn(threadId, "never sent", { signal: cancel.signal });
+
+    cancel.abort();
+
+    await expect(queued).rejects.toThrow("cancelled by the caller");
+    expect((await first).text).toBe("slow a");
+    await new Promise((r) => setTimeout(r, 150));
+    expect(prompts(logFile)).toEqual(["slow a"]);
+  });
+
+  it("cancelled while queued on a released thread, doesn't resume it", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "a");
+    await vi.waitFor(() => expect(logged(logFile).map((l) => l.method)).toContain("thread/unsubscribe"), { timeout: 2000 });
+    const cancel = new AbortController();
+    cancel.abort();
+
+    await expect(runner.runTurn(threadId, "never sent", { signal: cancel.signal })).rejects.toThrow("cancelled by the caller");
+
+    await new Promise((r) => setTimeout(r, 150));
+    expect(logged(logFile).map((l) => l.method)).not.toContain("thread/resume");
+  });
+
+  it("cancelled during its checks before turn/start, is never sent", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    const cancel = new AbortController();
+
+    const call = runner.runTurn(threadId, "never sent", { signal: cancel.signal, beforeStart: async () => cancel.abort() });
+
+    await expect(call).rejects.toThrow("cancelled by the caller");
+    await new Promise((r) => setTimeout(r, 150));
+    expect(prompts(logFile)).toEqual([]);
+  });
+
+  it("cancelled while running, is interrupted and reported as cancelled", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    const cancel = new AbortController();
+    const running = runner.runTurn(threadId, "hold", { signal: cancel.signal });
+    await vi.waitFor(() => expect(prompts(logFile)).toEqual(["hold"]), { timeout: 2000 });
+
+    cancel.abort();
+
+    expect(await withTimeout(running, 2000, "cancelled turn")).toMatchObject({ status: "interrupted", turnId: "u1", errorText: "turn was cancelled by the caller" });
+    writeFileSync(`${logFile}.release`, "");
+    await vi.waitFor(() => expect(logged(logFile).find((l) => l.method === "turn/interrupt")?.params).toEqual({ threadId, turnId: "u1" }), { timeout: 2000 });
+  });
+
+  it("cancelled while held behind a late acknowledgement, is never sent once the hold clears", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "noack-run", { timeoutMs: 100 });
+    const cancel = new AbortController();
+    const queued = runner.runTurn(threadId, "never sent", { signal: cancel.signal });
+    queued.catch(() => undefined);
+
+    cancel.abort();
+    writeFileSync(`${logFile}.ack`, "");
+
+    await expect(queued).rejects.toThrow("cancelled by the caller");
+    await vi.waitFor(() => expect(logged(logFile).map((l) => l.method)).toContain("test/turnEnded"), { timeout: 2000 });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(prompts(logFile)).toEqual(["noack-run"]);
+  });
+});
+
 // item 6 of the 2026-12-07 reground: a turn that ends badly keeps what Codex had already
 // answered, and the reason upstream gave; "after timeout" is only ever the local deadline's
 describe("a turn that ends interrupted or failed", () => {

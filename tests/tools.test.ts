@@ -168,6 +168,19 @@ describe("codex tool", () => {
     expect(result.structuredContent).toMatchObject({ content: text, status: "completed" });
   });
 
+  it("passes the request's abort signal to the turn, so a cancelled call sends no turn", async () => {
+    const runner = await makeRunner("happy");
+    const tool = createCodexTool(runner, await deps());
+    const cancel = new AbortController();
+    cancel.abort();
+
+    const result = await tool.handler(defaultCodexInput, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain("cancelled by the caller");
+    expect(result.structuredContent).toMatchObject({ threadId: "t1" });
+  });
+
   it("a failed turn returns the answer it had so far, then the upstream reason, as an error", async () => {
     const runner = await makeRunner("scripted-items", {
       FAKE_ITEMS: JSON.stringify([{ phase: "final_answer", text: "done so far" }]),

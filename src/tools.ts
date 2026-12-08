@@ -232,7 +232,7 @@ function runTurnWithProgress(
   extra: ToolExtra,
 ): Promise<TurnResult> {
   const progressToken = extra._meta?.progressToken;
-  const run = turnRunner.runTurn(threadId, prompt, runOptions);
+  const run = turnRunner.runTurn(threadId, prompt, { ...runOptions, signal: extra.signal });
 
   if (progressToken !== undefined) {
     let progress = 0;
