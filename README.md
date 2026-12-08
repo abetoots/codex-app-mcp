@@ -2,7 +2,7 @@
 
 ## What this is
 
-`codex mcp-server` was deprecated in codex-cli 0.149.1 and removed in 0.153.0
+`codex mcp-server` was deprecated in codex-cli 0.149.1 and removed in 0.154.0
 (PR [#42993](https://github.com/openai/codex/pull/42993)). This is a thin
 stdio MCP server that re-exposes the same `codex` / `codex-reply` tool
 interface the removed server offered, but drives it by talking to
@@ -14,8 +14,9 @@ protocol — instead of shelling out per call.
 - Node >= 20
 - the `codex` CLI on `PATH`, already authenticated (`codex login`, or an API
   key) — auth is not this server's job
-- a codex-cli new enough to have `codex app-server` (developed and tested
-  against codex-cli 0.154.0)
+- a codex-cli new enough to have `codex app-server` (developed against
+  codex-cli 0.154.0; tested, live included, against 0.174.0, which `schema/`
+  is generated from)
 
 ## Install
 
@@ -137,14 +138,17 @@ To check which version a running server is on, look at its stderr: it logs
 
 ## Testing
 
-- `npm test` runs the full suite (91 tests) against `tests/fake-app-server.mjs`,
+- `npm test` runs the full suite (233 tests) against `tests/fake-app-server.mjs`,
   a scripted stand-in for `codex app-server`. Fast, no network, no auth
   needed — this is what CI/every commit should run.
 - `bin/smoke.sh` (or `CODEX_LIVE=1 npm run smoke`) runs a real end-to-end
   check against your actual `codex` CLI: starts a thread, gets a reply,
   continues it same-process, then continues it again from a fresh
   `AppServerClient` (simulating a process restart), plus one call through the
-  `tools.ts` handler layer. **Run this after every `codex update`** —
+  `tools.ts` handler layer, and a `codex-reply` after a restart that must
+  still reach the thread's ticketed `claude` delegate tool (it needs the real
+  ticket helper; the call is refused at the delegate's path check, so no
+  Claude run or ticket budget is spent). **Run this after every `codex update`** —
   `codex app-server` is an experimental/unstable protocol surface, and this
   is the drift alarm that catches it before a skill call does.
 
