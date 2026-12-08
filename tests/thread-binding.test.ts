@@ -839,6 +839,60 @@ describe("codex-reply thread binding", () => {
     expect((await env.store.load("t1"))?.model).toBe("mA");
   });
 
+  it("a model change whose acknowledged turn is then cancelled is saved: app-server applied it", async () => {
+    const env = makeEnv();
+    await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd, model: "mA" }, extra);
+    const second = await boot(env);
+    const cancel = new AbortController();
+    setTimeout(() => cancel.abort(), 200);
+
+    const result = await second.reply.handler({ ...replyInput, threadId: "t1", model: "m1", prompt: "hold" }, { ...extra, signal: cancel.signal });
+    writeFileSync(`${env.logFile}.release`, "");
+
+    expect(result.structuredContent).toMatchObject({ status: "interrupted", turnId: "u1" });
+    expect((await env.store.load("t1"))?.model).toBe("m1");
+  });
+
+  it("two replies' model switches are saved in the order their turns ran", async () => {
+    const env = makeEnv();
+    await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd, model: "mA" }, extra);
+    // the first switch's save is slow, so without ordering the second would land first
+    class SlowFirstSave extends BindingStore {
+      override async save(binding: ThreadBinding): Promise<void> {
+        if (binding.model === "m1") await new Promise((r) => setTimeout(r, 300));
+        return super.save(binding);
+      }
+    }
+    const second = await boot(env, new SlowFirstSave(env.stateDir));
+
+    await Promise.all([
+      second.reply.handler({ ...replyInput, threadId: "t1", model: "m1" }, extra),
+      second.reply.handler({ ...replyInput, threadId: "t1", model: "m2" }, extra),
+    ]);
+
+    expect((await env.store.load("t1"))?.model).toBe("m2");
+  });
+
+  it.each([
+    ["acknowledged and running", true],
+    ["not yet acknowledged", false],
+  ])("a codex call cancelled while its turn is %s lets go of the thread only after the turn has ended", async (_state, acked) => {
+    const env = makeEnv();
+    if (acked) writeFileSync(`${env.logFile}.ack`, "");
+    const { codex } = await boot(env);
+    const cancel = new AbortController();
+    setTimeout(() => cancel.abort(), 200);
+
+    const result = await codex.handler({ ...codexInput, cwd: env.cwd, prompt: "noack-run" }, { ...extra, signal: cancel.signal });
+    if (!acked) writeFileSync(`${env.logFile}.ack`, "");
+
+    expect(result.structuredContent).toMatchObject({ status: "interrupted", turnId: acked ? "u1" : "" });
+    await waitFor(() => calls(env, "thread/unsubscribe").length === 1, "the cancelled thread's release");
+    const order = readFileSync(env.logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.seq !== undefined).sort((x, y) => x.seq - y.seq).map((l) => l.method);
+    expect(order.indexOf("test/turnEnded")).toBeGreaterThan(-1);
+    expect(order.indexOf("test/turnEnded")).toBeLessThan(order.indexOf("thread/unsubscribe"));
+  });
+
   it("a rejected model change is not persisted", async () => {
     const env = makeEnv();
     await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd, model: "mA" }, extra);

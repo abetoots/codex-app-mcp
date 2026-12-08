@@ -348,19 +348,28 @@ export class TurnRunner {
         }),
         this.client.onExit(() => done()),
       ];
+      let ended = false;
       function done(): void {
+        if (ended) return;
+        ended = true;
         for (const dispose of disposers) dispose();
         resolve();
       }
-      void this.client.request(CLIENT_REQUESTS.turnInterrupt, { threadId, turnId }).catch(() => undefined);
+      // app-server answers turn/interrupt once the turn has stopped, and answers it even to a
+      // connection no longer subscribed to the thread; an error means there was nothing left to
+      // stop. either way the hold ends, so it can't outlast an app-server that still answers
+      void this.client.request(CLIENT_REQUESTS.turnInterrupt, { threadId, turnId }).then(done, done);
     });
   }
 
-  // forgets a thread and unsubscribes it, for one whose id was never handed back to a caller
+  // forgets a thread and unsubscribes it, for one whose id was never handed back to a caller.
+  // waits for the thread's queue first, holds included: app-server sends a thread's events only
+  // to subscribers, so a stopped turn's end would never arrive. a thread released meanwhile
+  // needs nothing more
   async discardThread(threadId: string): Promise<void> {
-    this.knownThreadIds.delete(threadId);
     this.threadSettings.delete(threadId);
-    this.unsubscribe(threadId);
+    await this.threadLocks.get(threadId);
+    if (this.knownThreadIds.delete(threadId)) this.unsubscribe(threadId);
   }
 
   private releaseIfIdle(threadId: string, tail: Promise<unknown>): void {
@@ -393,6 +402,7 @@ export class TurnRunner {
         await options.beforeResume?.();
         ensureLive();
       });
+      ensureLive();
     }
     await options.beforeStart?.();
     ensureLive();

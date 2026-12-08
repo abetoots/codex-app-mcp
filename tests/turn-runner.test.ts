@@ -207,6 +207,30 @@ describe("a cancelled turn", () => {
     expect(logged(logFile).map((l) => l.method)).not.toContain("thread/resume");
   });
 
+  it("cancelled while its resume is in flight, runs no checks and sends no turn", async () => {
+    const logFile = newLog();
+    const client = tracked("binding-log", { FAKE_LOG: logFile });
+    await client.initialize();
+    const runner = new TurnRunner(client);
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "a");
+    await vi.waitFor(() => expect(logged(logFile).map((l) => l.method)).toContain("thread/unsubscribe"), { timeout: 2000 });
+    const cancel = new AbortController();
+    const request = client.request.bind(client);
+    vi.spyOn(client, "request").mockImplementation((method, params, onSettled) => {
+      const sent = request(method, params, onSettled);
+      // the cancel lands as the resume's reply arrives
+      if (method === "thread/resume") void sent.then(() => cancel.abort());
+      return sent;
+    });
+    const beforeStart = vi.fn(async () => {});
+
+    await expect(runner.runTurn(threadId, "never sent", { signal: cancel.signal, beforeStart })).rejects.toThrow("cancelled by the caller");
+
+    expect(beforeStart).not.toHaveBeenCalled();
+    expect(prompts(logFile)).toEqual(["a"]);
+  });
+
   it("cancelled during its checks before turn/start, is never sent", async () => {
     const logFile = newLog();
     const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
@@ -1121,6 +1145,56 @@ describe("an unacknowledged turn/start", () => {
     expect(stopped).toMatchObject({ status: "interrupted", turnId: "u1" });
     expect((await withTimeout(queued, 3000, "a2")).text).toBe("a2");
     expect(onThread(logFile, threadId).filter((m) => m !== "thread/unsubscribe")).toEqual(["turn/start noack-run", "turn/interrupt", "test/turnEnded", "turn/start a2"]);
+  });
+
+  it("a turn that ended before its deadline but is acknowledged after it frees the thread with no interrupt", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    expect(await runner.runTurn(threadId, "noack-early-end", { timeoutMs: 300 })).toMatchObject({ status: "interrupted", turnId: "" });
+    const next = runner.runTurn(threadId, "b");
+    writeFileSync(`${logFile}.ack`, "");
+
+    expect((await withTimeout(next, 2000, "b")).text).toBe("b");
+    expect(onThread(logFile, threadId)).not.toContain("turn/interrupt");
+  });
+
+  it("an error sent before the acknowledgement, within the deadline, reaches upstreamErrors", async () => {
+    const logFile = newLog();
+    writeFileSync(`${logFile}.ack`, "");
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const result = await withTimeout(runner.runTurn(threadId, "noack-early-end", { timeoutMs: 1500 }), 1200, "runTurn");
+
+    expect(result).toMatchObject({ status: "completed", text: "noack-early-end", upstreamErrors: [{ message: "early-err", code: "usageLimitExceeded" }] });
+  });
+
+  it("a cancel before the acknowledgement returns at once, and the late turn is interrupted", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    const cancel = new AbortController();
+    setTimeout(() => cancel.abort(), 100);
+
+    const result = await withTimeout(runner.runTurn(threadId, "noack-run", { timeoutMs: 10_000, signal: cancel.signal }), 1000, "runTurn");
+    writeFileSync(`${logFile}.ack`, "");
+
+    expect(result).toMatchObject({ status: "interrupted", turnId: "", text: "", errorText: "turn was cancelled by the caller" });
+    expect((await withTimeout(runner.runTurn(threadId, "b"), 2000, "b")).text).toBe("b");
+    expect(onThread(logFile, threadId).filter((m) => m.startsWith("turn/"))).toEqual(["turn/start noack-run", "turn/interrupt", "turn/start b"]);
+  });
+
+  it("a hold ends when app-server answers the interrupt, even with no turn/completed", async () => {
+    const logFile = newLog();
+    writeFileSync(`${logFile}.ack`, "");
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    expect(await runner.runTurn(threadId, "noack-run-silent", { timeoutMs: 100 })).toMatchObject({ status: "interrupted", turnId: "u1" });
+
+    expect((await withTimeout(runner.runTurn(threadId, "a2"), 2000, "a2")).text).toBe("a2");
   });
 
   it("another turn on the held thread ending doesn't free the hold", async () => {

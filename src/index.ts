@@ -74,8 +74,10 @@ export function createLazyTurnRunner(options: LazyTurnRunnerOptions): TurnRunner
   async function getRunner(): Promise<TurnRunner> {
     // an app-server shutting down after a lost transport takes no new work: wait for its exit,
     // which drops the session, then spawn a fresh one
-    const current = session;
-    if (current?.client.isShuttingDown()) await new Promise<void>((resolve) => current.client.onExit(() => resolve()));
+    for (let current = session; current?.client.isShuttingDown(); current = session) {
+      const shutting = current;
+      await new Promise<void>((resolve) => shutting.client.onExit(() => resolve()));
+    }
     if (session) return session.runner;
     const active = spawning ?? spawn();
     const next = await active;
@@ -104,8 +106,8 @@ export function createLazyTurnRunner(options: LazyTurnRunnerOptions): TurnRunner
       return runner.supportedEfforts(target);
     },
     async discardThread(threadId: string) {
-      const runner = await getRunner();
-      return runner.discardThread(threadId);
+      // with app-server gone, so is the thread: don't spawn a new one just to unsubscribe
+      return session?.runner.discardThread(threadId);
     },
   };
 }

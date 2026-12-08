@@ -182,7 +182,7 @@ describe("codex tool", () => {
     expect(startThread).not.toHaveBeenCalled();
   });
 
-  it("passes the request's abort signal to the turn, and lets go of the fresh thread a cancel leaves unused", async () => {
+  it("a call cancelled during thread/start saves no binding and lets go of the thread", async () => {
     const runner = await makeRunner("happy");
     const cancel = new AbortController();
     // the cancel lands while thread/start is in flight
@@ -194,13 +194,16 @@ describe("codex tool", () => {
     });
     const discardThread = vi.spyOn(runner, "discardThread");
     const runTurn = vi.spyOn(runner, "runTurn");
-    const tool = createCodexTool(runner, await deps());
+    const d = await deps();
+    const save = vi.spyOn(d.bindings, "save");
+    const tool = createCodexTool(runner, d);
 
     const result = await tool.handler(defaultCodexInput, asExtra({ ...fakeExtra(), signal: cancel.signal }));
 
     expect(result.isError).toBe(true);
     expect((result.content[0] as { text: string }).text).toContain("cancelled by the caller");
-    expect(runTurn.mock.calls[0][2]?.signal).toBe(cancel.signal);
+    expect(runTurn).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
     expect(discardThread).toHaveBeenCalledWith("t1");
   });
 
@@ -208,7 +211,7 @@ describe("codex tool", () => {
     const runner = await makeRunner("happy");
     const cancel = new AbortController();
     // cancelled while turn/start awaits its reply: the call returns interrupted, with no turn id
-    vi.spyOn(runner, "runTurn").mockImplementation(async (threadId) => {
+    const runTurn = vi.spyOn(runner, "runTurn").mockImplementation(async (threadId) => {
       cancel.abort();
       return { threadId, turnId: "", status: "interrupted", text: "", errorText: "turn was cancelled by the caller", declinedRequests: [], upstreamErrors: [] };
     });
@@ -217,6 +220,23 @@ describe("codex tool", () => {
 
     await tool.handler(defaultCodexInput, asExtra({ ...fakeExtra(), signal: cancel.signal }));
 
+    expect(runTurn.mock.calls[0][2]?.signal).toBe(cancel.signal);
+    expect(discardThread).toHaveBeenCalledWith("t1");
+  });
+
+  it("a call cancelled during a check that finds its effort invalid lets go of its thread", async () => {
+    const runner = await makeRunner("happy");
+    const cancel = new AbortController();
+    vi.spyOn(runner, "supportedEfforts").mockImplementation(async () => {
+      cancel.abort();
+      return { model: "m1", efforts: ["low"] };
+    });
+    const discardThread = vi.spyOn(runner, "discardThread");
+    const tool = createCodexTool(runner, await deps());
+
+    const result = await tool.handler({ ...defaultCodexInput, effort: "turbo" }, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(result.isError).toBe(true);
     expect(discardThread).toHaveBeenCalledWith("t1");
   });
 
@@ -372,23 +392,27 @@ describe("codex tool", () => {
 
   it("a turn resolving with status failed -> isError, errorText present, threadId present", async () => {
     const runner = await makeRunner("failed-turn");
+    const discardThread = vi.spyOn(runner, "discardThread");
     const tool = createCodexTool(runner, await deps());
 
     const result = await tool.handler(defaultCodexInput, asExtra(fakeExtra()));
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ threadId: "t1", status: "failed", errorText: "boom" });
+    expect(discardThread).not.toHaveBeenCalled();
     expect((result.content[0] as { text: string }).text).toMatch(/boom/);
   });
 
   it("a turn interrupted by caller timeout -> isError, threadId present", async () => {
     const runner = await makeRunner("hangs");
+    const discardThread = vi.spyOn(runner, "discardThread");
     const tool = createCodexTool(runner, await deps());
 
     const result = await tool.handler({ ...defaultCodexInput, "timeout-seconds": 1 }, asExtra(fakeExtra()));
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ threadId: "t1", status: "interrupted" });
+    expect(discardThread).not.toHaveBeenCalled();
     expect((result.content[0] as { text: string }).text).toMatch(/interrupted after timeout/);
   }, 3000);
 
@@ -477,6 +501,23 @@ describe("codex-reply tool", () => {
     expect((result.content[0] as { text: string }).text).toMatch(/no text|stale|empty/i);
     expect(result.structuredContent).toMatchObject({ threadId: "old-thread", status: "completed" });
     expect(typeof (result.structuredContent as { errorText?: unknown }).errorText).toBe("string");
+  });
+
+  it("a call already cancelled checks no grant and touches no thread", async () => {
+    const runner = await makeRunner("resume-then-turn");
+    const d = await deps(...REPLY_THREADS);
+    const check = vi.spyOn(d.grants, "check");
+    const ensureThread = vi.spyOn(runner, "ensureThread");
+    const tool = createCodexReplyTool(runner, d);
+    const cancel = new AbortController();
+    cancel.abort();
+
+    const result = await tool.handler({ ...defaultReplyInput, threadId: "old-thread" }, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ threadId: "old-thread", errorText: "cancelled by the caller" });
+    expect(check).not.toHaveBeenCalled();
+    expect(ensureThread).not.toHaveBeenCalled();
   });
 
   it("passes model and effort on turn/start when given, and omits both keys when not", async () => {

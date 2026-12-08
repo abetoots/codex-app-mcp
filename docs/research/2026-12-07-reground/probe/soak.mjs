@@ -42,8 +42,10 @@ const baseline = sample("baseline");
 
 let threadId;
 let max = baseline.n;
+// a failed warm-up fails the run too. limit: a process leaked by the warm-up is part of the
+// baseline, so the run can't see it; only growth after it
+let failures = warm.ok ? 0 : 1;
 const halves = [[], []]; // every sample's count, first half and second half of the run
-let failures = 0;
 for (let m = 0; m < minutes; m++) {
   const started = Date.now();
   const r = m % 2 === 0

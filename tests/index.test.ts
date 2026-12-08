@@ -155,6 +155,20 @@ describe("createLazyTurnRunner", () => {
     expect(firstAliveAtRespawn).toBe(false);
   });
 
+  it("discarding a thread with no app-server running spawns none", async () => {
+    let spawnCount = 0;
+    const lazy = createLazyTurnRunner({
+      createClient: () => {
+        spawnCount++;
+        return makeClient("happy");
+      },
+    });
+
+    await lazy.discardThread("t1");
+
+    expect(spawnCount).toBe(0);
+  });
+
   it("a thread's ensureThread settings survive a respawn between ensureThread and runTurn", async () => {
     const logFile = join(mkdtempSync(join(tmpdir(), "index-test-")), "app-server.log");
     const made: AppServerClient[] = [];

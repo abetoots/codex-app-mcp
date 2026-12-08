@@ -54,6 +54,7 @@ const CONFIG_UNSUPPORTED_TEXT =
   "the `config` field is not supported: a thread gets its MCP servers only from the project's " +
   "files, never from the caller. Drop `config` from the request. Nothing was sent to Codex.";
 
+const CANCELLED_TEXT = "cancelled by the caller";
 const NO_BINDING_TEXT =
   "this thread has no readable binding (it was started before bindings existed, by another " +
   "state directory, or its record is damaged), so it cannot be resumed. Start a new `codex` thread.";
@@ -292,6 +293,7 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
     if (input.config !== undefined) {
       return { isError: true, content: [{ type: "text", text: CONFIG_UNSUPPORTED_TEXT }] };
     }
+    if (extra.signal?.aborted) return buildRejectedResult(new Error(CANCELLED_TEXT), undefined, []);
 
     const dispatchId = randomUUID();
     // a thread without a cwd would run wherever app-server happens to be; bind it to ours
@@ -337,12 +339,13 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
     }
 
     // a cancelled call's result never reaches its caller (the MCP SDK drops it), so the thread it
-    // started can't be used, whatever became of its turn: let it go
+    // started can't be used, whatever became of its turn: let it go. not awaited: the runner lets
+    // go once any stopped turn has ended
     let startedId: string | undefined;
-    const abandonIfCancelled = async (): Promise<void> => {
-      if (startedId !== undefined && extra.signal?.aborted) await turnRunner.discardThread(startedId).catch(() => undefined);
+    const abandonIfCancelled = (): void => {
+      if (startedId !== undefined && extra.signal?.aborted) void turnRunner.discardThread(startedId).catch(() => undefined);
     };
-    if (extra.signal?.aborted) return buildRejectedResult(new Error("cancelled by the caller"), undefined, notes);
+    if (extra.signal?.aborted) return buildRejectedResult(new Error(CANCELLED_TEXT), undefined, notes);
     let threadId: string | undefined;
     try {
       const started = await turnRunner.startThread({
@@ -355,6 +358,11 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
         ...(ticketId !== undefined ? { config: delegateConfig(ticketId) } : {}),
       });
       startedId = started.threadId;
+      // cancelled during thread/start: no binding for a thread nobody will see
+      if (extra.signal?.aborted) {
+        abandonIfCancelled();
+        return buildRejectedResult(new Error(CANCELLED_TEXT), undefined, notes);
+      }
 
       // saved before the first turn: a thread that cannot be bound is never used, and its id is
       // not handed back either
@@ -387,7 +395,7 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
       // already exists by then; its id is returned so the caller can reuse it.
       const invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId });
       if (invalidEffort !== undefined) {
-        await abandonIfCancelled();
+        abandonIfCancelled();
         return buildRejectedResult(new Error(invalidEffort), threadId, notes);
       }
 
@@ -420,10 +428,10 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
         },
         extra,
       );
-      await abandonIfCancelled();
+      abandonIfCancelled();
       return buildToolResult(turnResult, notes);
     } catch (err) {
-      await abandonIfCancelled();
+      abandonIfCancelled();
       return buildRejectedResult(err, threadId, notes);
     }
   };
@@ -478,12 +486,15 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
   inputSchema: typeof codexReplyInputSchema;
   handler: ToolCallback<typeof codexReplyInputSchema>;
 } {
+  // each thread's latest pending model save, so saves land in the order their turns ran
+  const modelSaves = new Map<string, Promise<void>>();
   const handler: ToolCallback<typeof codexReplyInputSchema> = async (input, extra) => {
     // the zod .refine() above guarantees one of these is set before the handler ever runs
     const threadId = (input.threadId ?? input.conversationId) as string;
     // set by beforeStart: the effort is checked after any resume, against the model the turn
     // will run, since an unloaded thread can report no model at all
     let invalidEffort: string | undefined;
+    if (extra.signal?.aborted) return buildRejectedResult(new Error(CANCELLED_TEXT), threadId, []);
 
     try {
       // the thread's project, grant and settings come from its binding, never from the caller
@@ -540,8 +551,15 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
       // a model switch is recorded once app-server has accepted the turn that makes it (a turn
       // never acknowledged leaves the binding as it was); best effort, as the turn has run
       if (input.model !== undefined && turnResult.turnId !== "") {
-        const fresh = await deps.bindings.load(threadId).catch(() => undefined);
-        if (fresh && fresh.model !== input.model) await deps.bindings.save({ ...fresh, model: input.model }).catch(() => undefined);
+        const model = input.model;
+        // in turn order: a later turn's switch must not be overwritten by an earlier, slower save
+        const save = (modelSaves.get(threadId) ?? Promise.resolve()).then(async () => {
+          const fresh = await deps.bindings.load(threadId).catch(() => undefined);
+          if (fresh && fresh.model !== model) await deps.bindings.save({ ...fresh, model }).catch(() => undefined);
+        });
+        modelSaves.set(threadId, save);
+        await save;
+        if (modelSaves.get(threadId) === save) modelSaves.delete(threadId);
       }
       return buildToolResult(turnResult, []);
     } catch (err) {

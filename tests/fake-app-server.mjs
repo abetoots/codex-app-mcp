@@ -17,7 +17,11 @@ if (!scenario) {
 
 // --- wire primitives --------------------------------------------------------
 
+// binding-log, like app-server 0.174.0, sends a thread's notifications only while this
+// connection is subscribed to it
+const unsubscribed = new Set();
 function send(message) {
+  if (message.method !== undefined && unsubscribed.has(message.params?.threadId)) return;
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 }
 
@@ -485,7 +489,8 @@ const scenarios = {
   // gets no turn/start reply until the file $FAKE_LOG.ack exists; one starting with "noack-run"
   // then also keeps running until a turn/interrupt arrives, and ends 200 ms later ("noack-run-stray"
   // also sends a turn/completed for another turn on the thread meanwhile); one starting with
-  // "noack-done" answers and ends just before its late reply. while a reply waits, other requests
+  // "noack-done" answers and ends just before its late reply; "noack-early-end" errors, answers
+  // and ends at once, before waiting for $FAKE_LOG.ack to reply. while a reply waits, other requests
   // are still served. "hold-said" answers "so far", then holds like "hold".
   async "binding-log"() {
     const nextLogged = async () => {
@@ -516,11 +521,14 @@ const scenarios = {
           replyError(msg, { code: -32000, message: "thread is shutting down" });
         } else {
           loaded.add(msg.params.threadId);
+          unsubscribed.delete(msg.params.threadId);
           replyResult(msg, { thread: { id: msg.params.threadId }, model: process.env.FAKE_RESUME_MODEL ?? "m1" });
         }
       } else if (msg.method === "turn/interrupt") {
-        replyResult(msg, {});
-        interrupts.get(msg.params.turnId)?.();
+        // like app-server, answered once the turn has stopped
+        const stopping = interrupts.get(msg.params.turnId);
+        if (stopping) stopping(() => replyResult(msg, {}));
+        else replyResult(msg, {});
       } else if (msg.method === "thread/read") {
         const model = loaded.has(msg.params.threadId) ? (process.env.FAKE_READ_MODEL ?? "m1") : null;
         replyResult(msg, { thread: { id: msg.params.threadId, model } });
@@ -548,7 +556,14 @@ const scenarios = {
         if (prompt.startsWith("noack")) {
           // the reply waits for $FAKE_LOG.ack in its own task, so other threads are still served
           void (async () => {
+            if (prompt.startsWith("noack-early-end")) {
+              // the turn errors, answers and ends at once; its reply waits for $FAKE_LOG.ack
+              send({ method: "error", params: { threadId, turnId, error: { message: "early-err", codexErrorInfo: "usageLimitExceeded" }, willRetry: false } });
+              send({ method: "item/completed", params: { threadId, turnId, item: { id: "item-1", type: "agentMessage", phase: "final_answer", text: prompt } } });
+              send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
+            }
             while (!existsSync(`${process.env.FAKE_LOG}.ack`)) await sleep(20);
+            if (prompt.startsWith("noack-early-end")) return replyResult(msg, { turn: { id: turnId } });
             if (prompt.startsWith("noack-done")) {
               // the turn answers and ends before its turn/start reply goes out
               send({ method: "item/completed", params: { threadId, turnId, item: { id: "item-1", type: "agentMessage", phase: "final_answer", text: prompt } } });
@@ -563,10 +578,12 @@ const scenarios = {
             if (prompt.startsWith("noack-run-stray")) send({ method: "turn/completed", params: { threadId, turn: { id: "stray", status: "completed", items: [] } } });
             // runs until interrupted, then takes 200 ms to stop, as app-server's interrupt is
             // only a request: the turn ends when its turn/completed goes out
-            await new Promise((resolve) => interrupts.set(turnId, resolve));
+            const answerInterrupt = await new Promise((resolve) => interrupts.set(turnId, resolve));
             await sleep(200);
             appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: "test/turnEnded", params: { turnId }, seq: readCount + 0.5 })}\n`);
-            send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted", items: [] } } });
+            // "noack-run-silent" never reports its end, only answers the interrupt
+            if (!prompt.startsWith("noack-run-silent")) send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted", items: [] } } });
+            answerInterrupt();
           })();
           continue;
         }
@@ -783,6 +800,7 @@ rl.on("line", (line) => {
     if (process.env.FAKE_LOG) {
       appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: message.method, params: message.params, seq: message._seq })}\n`);
     }
+    if (scenario === "binding-log") unsubscribed.add(message.params?.threadId);
     if (process.env.FAKE_UNSUBSCRIBE === "error") replyError(message, { code: -32000, message: "unsubscribe failed" });
     else replyResult(message, { status: "unsubscribed" });
     return;

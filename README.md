@@ -95,7 +95,7 @@ hasn't even acknowledged by then comes back as `interrupted` with an empty
 can't tell which turn that text belonged to. If the acknowledgement arrives
 later, the server interrupts that turn at once. Either way, a turn stopped by
 its timeout or by a cancel holds its thread: later replies on it wait until
-app-server reports the turn ended (or app-server has exited). If app-server's stdout closes, or a write to its stdin
+app-server reports the turn ended or answers the interrupt (or has exited). If app-server's stdout closes, or a write to its stdin
 fails, the server stops it; a call made meanwhile waits for it to exit, then
 starts a fresh one. An app-server that stays up but stops answering is not
 detected: a turn on it ends at its `timeout-seconds`, other calls wait.
@@ -103,7 +103,8 @@ detected: a turn on it ends at its `timeout-seconds`, other calls wait.
 **A cancelled call stops its turn.** If the MCP client cancels a call, a turn
 not yet sent is never sent (whether it was queued, held or resuming), and a
 running turn is interrupted. A cancelled `codex` call also lets go of the
-thread it started, since its id never reaches the caller. A model switch on
+thread it started, since its id never reaches the caller (once any turn it
+stopped has ended). A model switch on
 `codex-reply` is saved to the thread's binding only once app-server has
 accepted the turn that makes it.
 
@@ -153,7 +154,7 @@ To check which version a running server is on, look at its stderr: it logs
 
 ## Testing
 
-- `npm test` runs 257 offline tests, most of them against
+- `npm test` runs 269 offline tests, most of them against
   `tests/fake-app-server.mjs`, a scripted stand-in for `codex app-server`; the
   three live smoke tests below are skipped unless `CODEX_LIVE=1`. Fast, no
   network, no auth needed — this is what CI/every commit should run.
