@@ -124,7 +124,7 @@ async function finishTurn(threadId, turnId, items = [{ phase: "final_answer", te
       },
     });
   });
-  send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+  send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
 }
 
 // minimal, method-appropriate params for each server->client approval/input request in the
@@ -294,11 +294,15 @@ const scenarios = {
     replyResult(turnStart, { turn: { id: turnId } });
     send({ method: "turn/started", params: threadStartedItem(threadId, turnId) });
     const items = JSON.parse(process.env.FAKE_ITEMS);
-    if (process.env.FAKE_TURN_STATUS !== "interrupted") return finishTurn(threadId, turnId, items);
+    // FAKE_TURN_STATUS=interrupted|failed ends the turn that way, with FAKE_TURN_ERROR as its
+    // turn.error message when set
+    const status = process.env.FAKE_TURN_STATUS;
+    if (status !== "interrupted" && status !== "failed") return finishTurn(threadId, turnId, items);
     items.forEach((item, index) => {
       send({ method: "item/completed", params: { threadId, turnId, item: { id: `item-${index + 1}`, type: "agentMessage", ...item } } });
     });
-    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted" } } });
+    const error = process.env.FAKE_TURN_ERROR !== undefined ? { message: process.env.FAKE_TURN_ERROR } : null;
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status, error, items: [] } } });
   },
 
   async "two-messages-no-final"() {
@@ -327,7 +331,7 @@ const scenarios = {
 
     send({
       method: "turn/completed",
-      params: { threadId, turn: { id: turnId, status: "failed", error: { message: "boom" } } },
+      params: { threadId, turn: { id: turnId, status: "failed", error: { message: "boom" }, items: [] } },
     });
   },
 
@@ -538,7 +542,7 @@ const scenarios = {
         while (prompt.startsWith("noack") && !existsSync(`${process.env.FAKE_LOG}.ack`)) await sleep(20);
         if (prompt.startsWith("noack-done")) {
           // the turn ends before its turn/start reply goes out
-          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } });
           replyResult(msg, { turn: { id: turnId } });
           continue;
         }
@@ -550,13 +554,13 @@ const scenarios = {
           for (let m = await nextLogged(); m.method !== "turn/interrupt"; m = await nextLogged()) backlog.push(m);
           await sleep(200);
           appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: "test/turnEnded", params: { turnId }, seq: readCount + 0.5 })}\n`);
-          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted" } } });
+          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted", items: [] } } });
           continue;
         }
         if (prompt.startsWith("slow")) await sleep(500);
         while (prompt.startsWith("hold") && !existsSync(`${process.env.FAKE_LOG}.release`)) await sleep(20);
         if (prompt.startsWith("fail")) {
-          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: { message: prompt } } } });
+          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "failed", error: { message: prompt }, items: [] } } });
         } else {
           await finishTurn(threadId, turnId, [{ phase: "final_answer", text: prompt }]);
         }
@@ -683,7 +687,7 @@ const scenarios = {
         item: { id: "stale-item", type: "agentMessage", phase: "final_answer", text: "STALE-A" },
       },
     });
-    send({ method: "turn/completed", params: { threadId, turn: { id: turnIdA, status: "completed" } } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnIdA, status: "completed", items: [] } } });
 
     await finishTurn(threadId, turnIdB, [{ phase: "final_answer", text: "real-B" }]);
   },
@@ -714,7 +718,7 @@ const scenarios = {
           item: { id: "item-1", type: "agentMessage", phase: "final_answer", text: "same-chunk" },
         },
       },
-      { jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } },
+      { jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [] } } },
     ];
     process.stdout.write(`${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
   },

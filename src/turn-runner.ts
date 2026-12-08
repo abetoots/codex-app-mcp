@@ -427,24 +427,16 @@ export class TurnRunner {
         this.client.on(SERVER_NOTIFICATIONS.turnCompleted, (params) => {
           const turn = extractCompletedTurn(params, threadId, turnId);
           if (!turn) return;
-          if (turn.status === "failed") {
-            finish({
-              threadId,
-              turnId: turn.id,
-              status: "failed",
-              text: "",
-              errorText: turn.error?.message ?? "turn failed",
-              declinedRequests,
-              upstreamErrors,
-            });
-            return;
-          }
-          const status = turn.status === "interrupted" ? "interrupted" : "completed";
+          // a failed or interrupted turn keeps what Codex had answered so far, and upstream's
+          // reason; "after timeout" is reserved for the local deadline, which sets no errorText
+          const status = turn.status === "failed" || turn.status === "interrupted" ? turn.status : "completed";
+          const errorText = status === "completed" ? undefined : (turn.error?.message || `turn ${status === "failed" ? "failed" : "was interrupted"}`);
           finish({
             threadId,
             turnId: turn.id,
             status,
             ...selectFinalText(messages),
+            ...(errorText !== undefined ? { errorText } : {}),
             declinedRequests,
             upstreamErrors,
           });

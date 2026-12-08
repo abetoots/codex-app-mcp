@@ -19,6 +19,13 @@ function makeClient(scenario: string, env: Record<string, string> = {}): AppServ
   });
 }
 
+// agent messages for the scripted-items scenario, by phase
+type Item = { text: string; phase?: string };
+const final = (text: string): Item => ({ phase: "final_answer", text });
+const partial = (text: string): Item => ({ phase: "partial_answer", text });
+const commentary = (text: string): Item => ({ phase: "commentary", text });
+const unphased = (text: string): Item => ({ text });
+
 const clients: AppServerClient[] = [];
 function tracked(scenario: string, env: Record<string, string> = {}): AppServerClient {
   const client = makeClient(scenario, env);
@@ -98,11 +105,6 @@ describe("final-answer selection", () => {
     expect(result.text).toBe("draft1\n\ndraft2");
   });
 
-  type Item = { text: string; phase?: string };
-  const final = (text: string): Item => ({ phase: "final_answer", text });
-  const partial = (text: string): Item => ({ phase: "partial_answer", text });
-  const commentary = (text: string): Item => ({ phase: "commentary", text });
-  const unphased = (text: string): Item => ({ text });
 
   it.each<[string, Item[], string, boolean]>([
     ["no messages", [], "", false],
@@ -144,6 +146,39 @@ describe("final-answer selection", () => {
     const result = await runner.runTurn(threadId, "hi");
 
     expect(result).toMatchObject({ status: "interrupted", text: "half done", partial: true });
+  });
+});
+
+// item 6 of the 2026-12-07 reground: a turn that ends badly keeps what Codex had already
+// answered, and the reason upstream gave; "after timeout" is only ever the local deadline's
+describe("a turn that ends interrupted or failed", () => {
+  it.each([
+    ["interrupted, with an upstream error", "interrupted", "rate limited", [final("half")], "half", "rate limited"],
+    ["interrupted, with no upstream error", "interrupted", undefined, [final("half")], "half", "turn was interrupted"],
+    ["failed, after a final answer", "failed", "boom", [commentary("skip"), final("done so far")], "done so far", "boom"],
+    ["failed, after a partial answer", "failed", "boom", [partial("maybe")], "maybe", "boom"],
+    ["failed, with no answer and no upstream error", "failed", undefined, [commentary("skip")], "", "turn failed"],
+    ["failed, with an empty upstream message", "failed", "", [], "", "turn failed"],
+  ] as const)("%s", async (_label, status, error, items, text, errorText) => {
+    const env: Record<string, string> = { FAKE_ITEMS: JSON.stringify(items), FAKE_TURN_STATUS: status };
+    if (error !== undefined) env.FAKE_TURN_ERROR = error;
+    const runner = await makeRunner("scripted-items", env);
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const result = await runner.runTurn(threadId, "hi");
+
+    expect(result).toMatchObject({ status, text, errorText });
+    expect(result.partial === true).toBe(items.some((i) => i.phase === "partial_answer"));
+  });
+
+  it("the local deadline sets no errorText of its own, so the timeout wording stays the tool layer's", async () => {
+    const runner = await makeRunner("binding-log", { FAKE_LOG: join(mkdtempSync(join(tmpdir(), "turn-runner-ack-")), "log") });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const result = await runner.runTurn(threadId, "noack", { timeoutMs: 100 });
+
+    expect(result.status).toBe("interrupted");
+    expect(result.errorText).toBeUndefined();
   });
 });
 

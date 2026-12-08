@@ -93,6 +93,11 @@ at once, and later replies on the same thread wait until it has ended (or
 app-server has exited). If app-server stops answering on stdout, or stops
 reading its stdin, the server stops it and the next call starts a fresh one.
 
+**A turn that fails or is interrupted keeps its answer so far.** The result is an
+error (`isError`), its text is whatever Codex had answered, then the reason
+app-server gave (also in `structuredContent.errorText`). "turn was interrupted
+after timeout" means the server's own `timeout-seconds` ran out.
+
 ### Thread bindings
 
 `codex` asks the grant checker (`AI_GRANT_CHECK`, default

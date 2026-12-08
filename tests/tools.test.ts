@@ -168,6 +168,39 @@ describe("codex tool", () => {
     expect(result.structuredContent).toMatchObject({ content: text, status: "completed" });
   });
 
+  it("a failed turn returns the answer it had so far, then the upstream reason, as an error", async () => {
+    const runner = await makeRunner("scripted-items", {
+      FAKE_ITEMS: JSON.stringify([{ phase: "final_answer", text: "done so far" }]),
+      FAKE_TURN_STATUS: "failed",
+      FAKE_TURN_ERROR: "boom",
+    });
+    const tool = createCodexTool(runner, await deps());
+
+    const result = await tool.handler(defaultCodexInput, asExtra(fakeExtra()));
+
+    expect(result.isError).toBe(true);
+    const text = (result.content[0] as { text: string }).text;
+    expect(text.endsWith("done so far\n\nboom")).toBe(true);
+    expect(result.structuredContent).toMatchObject({ content: text, status: "failed", errorText: "boom" });
+  });
+
+  it("an upstream interruption is not reported as a timeout", async () => {
+    const runner = await makeRunner("scripted-items", {
+      FAKE_ITEMS: JSON.stringify([{ phase: "final_answer", text: "half" }]),
+      FAKE_TURN_STATUS: "interrupted",
+      FAKE_TURN_ERROR: "rate limited",
+    });
+    const tool = createCodexTool(runner, await deps());
+
+    const result = await tool.handler(defaultCodexInput, asExtra(fakeExtra()));
+
+    expect(result.isError).toBe(true);
+    const text = (result.content[0] as { text: string }).text;
+    expect(text.endsWith("half\n\nrate limited")).toBe(true);
+    expect(text).not.toContain("after timeout");
+    expect(result.structuredContent).toMatchObject({ content: text, status: "interrupted", errorText: "rate limited" });
+  });
+
   it("surfaces the real upstream reason (not the generic guess) when app-server sent one", async () => {
     const runner = await makeRunner("usage-limit-then-empty");
     const tool = createCodexTool(runner, await deps());
@@ -291,7 +324,7 @@ describe("codex tool", () => {
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ threadId: "t1", status: "interrupted" });
-    expect((result.content[0] as { text: string }).text).toMatch(/interrupted/);
+    expect((result.content[0] as { text: string }).text).toMatch(/interrupted after timeout/);
   }, 3000);
 
   it("sends notifications/progress roughly every 10s while a turn is in flight, when a progressToken is present", async () => {
