@@ -138,9 +138,10 @@ To check which version a running server is on, look at its stderr: it logs
 
 ## Testing
 
-- `npm test` runs the full suite (233 tests) against `tests/fake-app-server.mjs`,
-  a scripted stand-in for `codex app-server`. Fast, no network, no auth
-  needed — this is what CI/every commit should run.
+- `npm test` runs 233 offline tests, most of them against
+  `tests/fake-app-server.mjs`, a scripted stand-in for `codex app-server`; the
+  three live smoke tests below are skipped unless `CODEX_LIVE=1`. Fast, no
+  network, no auth needed — this is what CI/every commit should run.
 - `bin/smoke.sh` (or `CODEX_LIVE=1 npm run smoke`) runs a real end-to-end
   check against your actual `codex` CLI: starts a thread, gets a reply,
   continues it same-process, then continues it again from a fresh
