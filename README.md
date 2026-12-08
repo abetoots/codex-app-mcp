@@ -91,7 +91,8 @@ effort and instructions, including any a reply switched to.
 
 **`timeout-seconds` counts from when the turn is sent.** A turn app-server
 hasn't even acknowledged by then comes back as `interrupted` with an empty
-`turnId`. If the acknowledgement arrives later, the server interrupts that turn
+`turnId` and no answer text, even if Codex had started answering: the server
+can't tell which turn that text belonged to. If the acknowledgement arrives later, the server interrupts that turn
 at once, and later replies on the same thread wait until it has ended (or
 app-server has exited). If app-server's stdout closes, or a write to its stdin
 fails, the server stops it; a call made meanwhile waits for it to exit, then
@@ -100,7 +101,8 @@ detected: a turn on it ends at its `timeout-seconds`, other calls wait.
 
 **A cancelled call stops its turn.** If the MCP client cancels a call, a turn
 not yet sent is never sent (whether it was queued, held or resuming), and a
-running turn is interrupted.
+running turn is interrupted. A `codex` call cancelled before its first turn
+lets go of the thread it started, since its id never reaches the caller.
 
 **A turn that fails or is interrupted keeps its answer so far.** The result is an
 error (`isError`), its text is whatever Codex had answered, then the reason
@@ -147,7 +149,7 @@ To check which version a running server is on, look at its stderr: it logs
 
 ## Testing
 
-- `npm test` runs 233 offline tests, most of them against
+- `npm test` runs 252 offline tests, most of them against
   `tests/fake-app-server.mjs`, a scripted stand-in for `codex app-server`; the
   three live smoke tests below are skipped unless `CODEX_LIVE=1`. Fast, no
   network, no auth needed — this is what CI/every commit should run.

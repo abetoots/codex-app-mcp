@@ -479,7 +479,7 @@ const scenarios = {
   // what reached app-server across several processes. serves any number of threads (t1, t2, ..),
   // resumes, and turns; model "m1" supports only low/high effort. a prompt starting with "slow"
   // holds its turn open for half a second; one starting with "hold" holds it until the file
-  // $FAKE_LOG.release exists; one starting with "fail" ends with status "failed". the first $FAKE_RESUME_FAILS thread/resume requests get an error; thread/read reports model $FAKE_READ_MODEL (default m1) for a thread
+  // $FAKE_LOG.release exists; one starting with "fail" ends with status "failed". the first $FAKE_RESUME_FAILS thread/resume requests get an error, the others report model $FAKE_RESUME_MODEL (default m1); thread/read reports model $FAKE_READ_MODEL (default m1) for a thread
   // it has loaded, and null for one it hasn't, as upstream can; $FAKE_RESUME_EXIT exits on a resume;
   // model/list waits while the file $FAKE_LOG.hold-list exists; a prompt starting with "noack"
   // gets no turn/start reply until the file $FAKE_LOG.ack exists; one starting with "noack-run"
@@ -516,7 +516,7 @@ const scenarios = {
           replyError(msg, { code: -32000, message: "thread is shutting down" });
         } else {
           loaded.add(msg.params.threadId);
-          replyResult(msg, { thread: { id: msg.params.threadId } });
+          replyResult(msg, { thread: { id: msg.params.threadId }, model: process.env.FAKE_RESUME_MODEL ?? "m1" });
         }
       } else if (msg.method === "turn/interrupt") {
         replyResult(msg, {});
@@ -536,6 +536,7 @@ const scenarios = {
                 { reasoningEffort: "high", description: "" },
               ],
             },
+            { id: "m2", model: "m2", supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "" }] },
           ],
           nextCursor: null,
         });

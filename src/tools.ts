@@ -336,6 +336,13 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
       notes.push(COMPACT_PROMPT_NOTE);
     }
 
+    // a cancelled call's result never reaches its caller (the MCP SDK drops it), so a thread it
+    // started and never ran a turn on can't be used: let it go
+    let startedId: string | undefined;
+    const abandonIfCancelled = async (): Promise<void> => {
+      if (startedId !== undefined && extra.signal?.aborted) await turnRunner.discardThread(startedId).catch(() => undefined);
+    };
+    if (extra.signal?.aborted) return buildRejectedResult(new Error("cancelled by the caller"), undefined, notes);
     let threadId: string | undefined;
     try {
       const started = await turnRunner.startThread({
@@ -347,7 +354,7 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
         developerInstructions,
         ...(ticketId !== undefined ? { config: delegateConfig(ticketId) } : {}),
       });
-      const startedId = started.threadId;
+      startedId = started.threadId;
 
       // saved before the first turn: a thread that cannot be bound is never used, and its id is
       // not handed back either
@@ -379,7 +386,10 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
       // `model` the default comes from the codex config, which this server can't see. the thread
       // already exists by then; its id is returned so the caller can reuse it.
       const invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId });
-      if (invalidEffort !== undefined) return buildRejectedResult(new Error(invalidEffort), threadId, notes);
+      if (invalidEffort !== undefined) {
+        await abandonIfCancelled();
+        return buildRejectedResult(new Error(invalidEffort), threadId, notes);
+      }
 
       // model went on thread/start above; effort has no thread/start field, so it rides on the
       // first turn/start, where app-server makes it sticky for the rest of the thread.
@@ -412,6 +422,8 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
       );
       return buildToolResult(turnResult, notes);
     } catch (err) {
+      // a rejected turn never reached turn/start
+      await abandonIfCancelled();
       return buildRejectedResult(err, threadId, notes);
     }
   };

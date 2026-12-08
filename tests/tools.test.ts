@@ -168,8 +168,9 @@ describe("codex tool", () => {
     expect(result.structuredContent).toMatchObject({ content: text, status: "completed" });
   });
 
-  it("passes the request's abort signal to the turn, so a cancelled call sends no turn", async () => {
+  it("a call already cancelled starts no thread", async () => {
     const runner = await makeRunner("happy");
+    const startThread = vi.spyOn(runner, "startThread");
     const tool = createCodexTool(runner, await deps());
     const cancel = new AbortController();
     cancel.abort();
@@ -178,7 +179,42 @@ describe("codex tool", () => {
 
     expect(result.isError).toBe(true);
     expect((result.content[0] as { text: string }).text).toContain("cancelled by the caller");
+    expect(startThread).not.toHaveBeenCalled();
+  });
+
+  it("passes the request's abort signal to the turn, and lets go of the fresh thread a cancel leaves unused", async () => {
+    const runner = await makeRunner("happy");
+    const cancel = new AbortController();
+    // the cancel lands while thread/start is in flight
+    const startThread = runner.startThread.bind(runner);
+    vi.spyOn(runner, "startThread").mockImplementation(async (options) => {
+      const started = await startThread(options);
+      cancel.abort();
+      return started;
+    });
+    const discardThread = vi.spyOn(runner, "discardThread");
+    const runTurn = vi.spyOn(runner, "runTurn");
+    const tool = createCodexTool(runner, await deps());
+
+    const result = await tool.handler(defaultCodexInput, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain("cancelled by the caller");
+    expect(runTurn.mock.calls[0][2]?.signal).toBe(cancel.signal);
+    expect(discardThread).toHaveBeenCalledWith("t1");
+  });
+
+  it("a turn that fails to start, uncancelled, keeps its thread: the caller gets the id to retry", async () => {
+    const runner = await makeRunner("happy");
+    vi.spyOn(runner, "runTurn").mockRejectedValue(new Error("turn start failed"));
+    const discardThread = vi.spyOn(runner, "discardThread");
+    const tool = createCodexTool(runner, await deps());
+
+    const result = await tool.handler(defaultCodexInput, asExtra(fakeExtra()));
+
+    expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ threadId: "t1" });
+    expect(discardThread).not.toHaveBeenCalled();
   });
 
   it("a failed turn returns the answer it had so far, then the upstream reason, as an error", async () => {

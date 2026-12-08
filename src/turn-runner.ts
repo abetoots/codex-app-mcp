@@ -272,17 +272,20 @@ export class TurnRunner {
 
   private async resume(threadId: string, settings: HeldSettings, before?: () => Promise<void>): Promise<void> {
     let sent = false;
-    const resume = (): Promise<unknown> => {
+    const resume = async (): Promise<void> => {
       sent = true;
-      return this.client.request(CLIENT_REQUESTS.threadResume, {
+      const reply = await this.client.request<{ model?: unknown }>(CLIENT_REQUESTS.threadResume, {
         threadId,
         cwd: settings.cwd,
         approvalPolicy: settings.approvalPolicy,
         sandbox: settings.sandbox,
         config: settings.config,
-        // the reply is discarded, so don't have app-server send the whole history back
+        // only the reply's model is used, so don't have app-server send the whole history back
         excludeTurns: true,
       });
+      // the thread's current model, which another process may have switched since this one
+      // last held it: effort checks go by it
+      if (typeof reply?.model === "string") settings.model = reply.model;
     };
     try {
       // only a failed request is retried; a throw from `before` ends the call
@@ -384,7 +387,12 @@ export class TurnRunner {
     };
     ensureLive();
     const held = this.threadSettings.get(threadId);
-    if (held !== undefined && !this.knownThreadIds.has(threadId)) await this.resume(threadId, held, options.beforeResume);
+    if (held !== undefined && !this.knownThreadIds.has(threadId)) {
+      await this.resume(threadId, held, async () => {
+        await options.beforeResume?.();
+        ensureLive();
+      });
+    }
     await options.beforeStart?.();
     ensureLive();
     const effort = options.effort;
@@ -500,7 +508,9 @@ export class TurnRunner {
         ] as const
       ).map(([method, handle]) =>
         this.client.on(method, (params) => {
-          if (turnId === undefined) early.push([handle, params]);
+          if (turnId !== undefined || (params as { threadId?: unknown })?.threadId !== threadId) return;
+          // a settled call only needs to know whether its turn already ended
+          if (!settled || handle === onTurnCompleted) early.push([handle, params]);
         }),
       );
       const started = this.client

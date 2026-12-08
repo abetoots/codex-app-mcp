@@ -192,6 +192,21 @@ describe("a cancelled turn", () => {
     expect(logged(logFile).map((l) => l.method)).not.toContain("thread/resume");
   });
 
+  it("cancelled during its check before the resume, doesn't resume", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "a");
+    await vi.waitFor(() => expect(logged(logFile).map((l) => l.method)).toContain("thread/unsubscribe"), { timeout: 2000 });
+    const cancel = new AbortController();
+
+    const call = runner.runTurn(threadId, "never sent", { signal: cancel.signal, beforeResume: async () => cancel.abort() });
+
+    await expect(call).rejects.toThrow("cancelled by the caller");
+    await new Promise((r) => setTimeout(r, 150));
+    expect(logged(logFile).map((l) => l.method)).not.toContain("thread/resume");
+  });
+
   it("cancelled during its checks before turn/start, is never sent", async () => {
     const logFile = newLog();
     const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
@@ -1126,6 +1141,20 @@ describe("an unacknowledged turn/start", () => {
 
     // the fake lists only m1: an effort check against mB finds nothing to check against
     expect(await runner.supportedEfforts({ threadId })).toBeUndefined();
+  });
+
+  it("after a resume, effort checks use the model app-server resumed the thread on", async () => {
+    const logFile = newLog();
+    // another process switched the thread to m2 while this one had released it
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile, FAKE_RESUME_MODEL: "m2" });
+    const { threadId } = await runner.startThread({ ...readOnlySettings, model: "m1" });
+    await runner.runTurn(threadId, "a");
+    await vi.waitFor(() => expect(onThread(logFile, threadId)).toContain("thread/unsubscribe"), { timeout: 2000 });
+    let checked: unknown;
+
+    await runner.runTurn(threadId, "b", { beforeStart: async () => void (checked = await runner.supportedEfforts({ threadId })) });
+
+    expect(checked).toEqual({ model: "m2", efforts: ["medium"] });
   });
 
   it("the deadline's result keeps the answer received so far", async () => {

@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AppServerClient } from "../src/app-server-client.js";
 import type { ThreadSettings } from "../src/turn-runner.js";
@@ -173,8 +173,10 @@ describe("createLazyTurnRunner", () => {
     expect((await lazy.runTurn("old", "hi")).text).toBe("hi");
 
     expect(made).toHaveLength(2);
-    const methods = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).method).filter((m: string) => m !== "test/env");
-    expect(methods).toEqual(["thread/resume", "turn/start", "thread/unsubscribe"]);
+    const methods = (): string[] => readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).method).filter((m: string) => m !== "test/env");
+    // the release goes out after the result; wait for the fake to log it
+    await vi.waitFor(() => expect(methods()).toContain("thread/unsubscribe"), { timeout: 2000 });
+    expect(methods()).toEqual(["thread/resume", "turn/start", "thread/unsubscribe"]);
   });
 
   it("a call made while the app-server is shutting down after a lost transport waits for it, then respawns", async () => {
