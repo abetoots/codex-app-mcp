@@ -336,8 +336,8 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
       notes.push(COMPACT_PROMPT_NOTE);
     }
 
-    // a cancelled call's result never reaches its caller (the MCP SDK drops it), so a thread it
-    // started and never ran a turn on can't be used: let it go
+    // a cancelled call's result never reaches its caller (the MCP SDK drops it), so the thread it
+    // started can't be used, whatever became of its turn: let it go
     let startedId: string | undefined;
     const abandonIfCancelled = async (): Promise<void> => {
       if (startedId !== undefined && extra.signal?.aborted) await turnRunner.discardThread(startedId).catch(() => undefined);
@@ -420,9 +420,9 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
         },
         extra,
       );
+      await abandonIfCancelled();
       return buildToolResult(turnResult, notes);
     } catch (err) {
-      // a rejected turn never reached turn/start
       await abandonIfCancelled();
       return buildRejectedResult(err, threadId, notes);
     }
@@ -526,22 +526,23 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
           effort: input.effort,
           // the check again right before any resume, which loads the thread's MCP servers
           beforeResume: async () => void (await allowedDecision(deps, resumeRequest, bound.effectiveHash)),
-          // under the thread's lock, after any queue wait and resume: the effort check, the grant
-          // check again, then the model switch is recorded, so a restart resumes on the model the
-          // thread last used
+          // under the thread's lock, after any queue wait and resume: the effort check, then the
+          // grant check again
           beforeStart: async () => {
             invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId });
             if (invalidEffort !== undefined) throw new Error(invalidEffort);
             // the grant check comes last, so no lookup can outlast a revocation it missed
             await allowedDecision(deps, resumeRequest, bound.effectiveHash);
-            if (input.model === undefined) return;
-            const fresh = await deps.bindings.load(threadId);
-            if (!fresh) throw new Error(NO_BINDING_TEXT);
-            if (fresh.model !== input.model) await deps.bindings.save({ ...fresh, model: input.model });
           },
         },
         extra,
       );
+      // a model switch is recorded once app-server has accepted the turn that makes it (a turn
+      // never acknowledged leaves the binding as it was); best effort, as the turn has run
+      if (input.model !== undefined && turnResult.turnId !== "") {
+        const fresh = await deps.bindings.load(threadId).catch(() => undefined);
+        if (fresh && fresh.model !== input.model) await deps.bindings.save({ ...fresh, model: input.model }).catch(() => undefined);
+      }
       return buildToolResult(turnResult, []);
     } catch (err) {
       if (invalidEffort !== undefined) return buildRejectedResult(new Error(invalidEffort), threadId, []);

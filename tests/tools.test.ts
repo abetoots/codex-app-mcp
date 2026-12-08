@@ -204,6 +204,22 @@ describe("codex tool", () => {
     expect(discardThread).toHaveBeenCalledWith("t1");
   });
 
+  it("a call cancelled after its turn was sent lets go of its thread too", async () => {
+    const runner = await makeRunner("happy");
+    const cancel = new AbortController();
+    // cancelled while turn/start awaits its reply: the call returns interrupted, with no turn id
+    vi.spyOn(runner, "runTurn").mockImplementation(async (threadId) => {
+      cancel.abort();
+      return { threadId, turnId: "", status: "interrupted", text: "", errorText: "turn was cancelled by the caller", declinedRequests: [], upstreamErrors: [] };
+    });
+    const discardThread = vi.spyOn(runner, "discardThread");
+    const tool = createCodexTool(runner, await deps());
+
+    await tool.handler(defaultCodexInput, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(discardThread).toHaveBeenCalledWith("t1");
+  });
+
   it("a turn that fails to start, uncancelled, keeps its thread: the caller gets the id to retry", async () => {
     const runner = await makeRunner("happy");
     vi.spyOn(runner, "runTurn").mockRejectedValue(new Error("turn start failed"));

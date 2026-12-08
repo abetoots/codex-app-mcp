@@ -120,7 +120,7 @@ async function boot(env: Env, bindings: BindingStore = new BindingStore(env.stat
   const runner = new TurnRunner(client);
   // a fresh store each boot, so nothing but the files on disk survives a restart
   const deps = { bindings, grants: env.grants };
-  return { codex: createCodexTool(runner, deps), reply: createCodexReplyTool(runner, deps) };
+  return { runner, codex: createCodexTool(runner, deps), reply: createCodexReplyTool(runner, deps) };
 }
 
 const extra = { _meta: undefined, sendNotification: vi.fn(async () => {}) } as any;
@@ -807,6 +807,36 @@ describe("codex-reply thread binding", () => {
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ content: textOf(result), threadId: "t-unknown" });
+  });
+
+  it("a model change whose turn is cancelled before turn/start is not persisted", async () => {
+    const env = makeEnv();
+    await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd, model: "mA" }, extra);
+    const second = await boot(env);
+    const cancel = new AbortController();
+    // the cancel lands during the effort check, after the resume
+    const supportedEfforts = second.runner.supportedEfforts.bind(second.runner);
+    vi.spyOn(second.runner, "supportedEfforts").mockImplementation(async (target) => {
+      cancel.abort();
+      return supportedEfforts(target);
+    });
+
+    const result = await second.reply.handler({ ...replyInput, threadId: "t1", model: "m1", effort: "low" }, { ...extra, signal: cancel.signal });
+
+    expect(result.isError).toBe(true);
+    expect(calls(env, "turn/start").filter((c) => c.params.threadId === "t1")).toHaveLength(1);
+    expect((await env.store.load("t1"))?.model).toBe("mA");
+  });
+
+  it("a model change whose turn is never acknowledged is not persisted", async () => {
+    const env = makeEnv();
+    await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd, model: "mA" }, extra);
+    const second = await boot(env);
+
+    const result = await second.reply.handler({ ...replyInput, threadId: "t1", model: "mB", prompt: "noack", "timeout-seconds": 1 }, extra);
+
+    expect(result.structuredContent).toMatchObject({ status: "interrupted", turnId: "" });
+    expect((await env.store.load("t1"))?.model).toBe("mA");
   });
 
   it("a rejected model change is not persisted", async () => {

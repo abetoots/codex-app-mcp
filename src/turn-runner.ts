@@ -410,6 +410,8 @@ export class TurnRunner {
     return new Promise<TurnResult>((resolve, reject) => {
       const cleanup = (): void => {
         if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+        // from here only an early turn/completed matters (see `early` below)
+        early.splice(0, early.length, ...early.filter(([handle]) => handle === onTurnCompleted));
         for (const dispose of disposers) dispose();
         this.activeDeclines.delete(threadId);
       };
@@ -541,6 +543,7 @@ export class TurnRunner {
             } else if (!early.some(([handle, params]) => handle === onTurnCompleted && extractCompletedTurn(params, threadId, turnId))) {
               lateTurnEnded = this.stopLateTurn(threadId, turnId);
             }
+            early.length = 0;
           },
         )
         .then(
