@@ -35,12 +35,12 @@ The one failure, call 25, was a `codex-reply` that hit the 120 s timeout. Every 
 
 ## The soak again, on the reviewed code (2026-12-08, 11f7512)
 
-The same script, re-run after the gauntlet's cancellation, hold and stdout-decoding changes, with its stricter verdict. It also now finds `dist/index.js` from its own location, so `<cwd>` can be any directory. Log: [soak-11f7512.log](soak-11f7512.log).
+The same script, re-run after the gauntlet's cancellation, hold and stdout-decoding changes, with its stricter verdict. It also now finds `dist/index.js` from its own location, so `<cwd>` can be any directory; it resolves `<cwd>` to an absolute path; and it passes `CODEX_BIN` through, so a dry run can use the fake app-server (without it, the soak runs the real codex). Log: [soak-11f7512.log](soak-11f7512.log).
 
 | Check | Result |
 |---|---|
 | Processes back at baseline after the run | Yes: baseline 1 (app-server), final 1, no zombies. |
-| No growth over 30 minutes | Yes: median 3 in both halves; peak 8. |
+| No growth over 30 minutes | Yes: median 3 in both halves; peak 8, for one call (m27: npm, sh and MainThread processes under a thread's MCP servers), back to 3 at the next. |
 | Calls answered | 30 of 30, plus the warm-up, each with its token. |
 
 Verdict: PASS, exit 0.

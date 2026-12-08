@@ -8,11 +8,13 @@
 // not a brief spike while one slow turn's thread stays loaded.
 // exits 1 on FAIL. usage: node soak.mjs <cwd> [minutes]
 import { execSync } from "node:child_process";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-const cwd = process.argv[2];
+// absolute, as it is used twice: as the bridge's own directory and as each call's cwd
+const cwd = resolve(process.argv[2]);
 const minutes = Number(process.argv[3] ?? 30);
 const t0 = Date.now();
 const log = (...a) => console.log(`[${((Date.now() - t0) / 1000).toFixed(0)}s]`, ...a);
@@ -28,7 +30,10 @@ function descendants(root) {
 
 // the built bridge, found from this script's place in the repo, so <cwd> can be any directory
 const bridgeEntry = fileURLToPath(new URL("../../../../dist/index.js", import.meta.url));
-const transport = new StdioClientTransport({ command: "node", args: [bridgeEntry], cwd, stderr: "ignore" });
+// the SDK passes the bridge only a short allowlist of environment variables: pass CODEX_BIN too, so
+// a run can point at another codex (the fake, for a dry run); unset, it is the real codex on PATH
+const env = { ...getDefaultEnvironment(), ...(process.env.CODEX_BIN ? { CODEX_BIN: process.env.CODEX_BIN } : {}) };
+const transport = new StdioClientTransport({ command: "node", args: [bridgeEntry], cwd, env, stderr: "ignore" });
 const client = new Client({ name: "soak", version: "0.0.0" });
 await client.connect(transport);
 const bridge = transport.pid;
