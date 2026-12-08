@@ -8,6 +8,7 @@
 // not a brief spike while one slow turn's thread stays loaded.
 // exits 1 on FAIL. usage: node soak.mjs <cwd> [minutes]
 import { execSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -25,7 +26,9 @@ function descendants(root) {
   return { n: found.length, zombies: found.filter((r) => r[2].startsWith("Z")).length, names: found.map((r) => r[3]).sort().join(",") };
 }
 
-const transport = new StdioClientTransport({ command: "node", args: ["dist/index.js"], cwd, stderr: "ignore" });
+// the built bridge, found from this script's place in the repo, so <cwd> can be any directory
+const bridgeEntry = fileURLToPath(new URL("../../../../dist/index.js", import.meta.url));
+const transport = new StdioClientTransport({ command: "node", args: [bridgeEntry], cwd, stderr: "ignore" });
 const client = new Client({ name: "soak", version: "0.0.0" });
 await client.connect(transport);
 const bridge = transport.pid;

@@ -1,0 +1,163 @@
+[5s] warm-up {"ok":true,"threadId":"01a253d7-388e-7642-bdb7-2f44b11b1a28","text":"WARM."}
+[94s] baseline 1 descendants (0 zombie) codex
+[97s] call 0 {"ok":true,"threadId":"01a253d8-a74d-7f60-afbb-acada08a9ceb","text":"S0."}
+[97s]   m0 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[112s]   m0 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[127s]   m0 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[142s]   m0 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[163s] call 1 {"ok":true,"threadId":"01a253d8-a74d-7f60-afbb-acada08a9ceb","text":"S0."}
+[163s]   m1 2 descendants (0 zombie) codex,scrapling-mcp
+[178s]   m1 2 descendants (0 zombie) codex,scrapling-mcp
+[193s]   m1 2 descendants (0 zombie) codex,scrapling-mcp
+[208s]   m1 2 descendants (0 zombie) codex,scrapling-mcp
+[227s] call 2 {"ok":true,"threadId":"01a253da-9f56-74f1-af86-428dc62a8511","text":"S2"}
+[227s]   m2 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[242s]   m2 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[257s]   m2 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[271s]   m2 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[293s] call 3 {"ok":true,"threadId":"01a253da-9f56-74f1-af86-428dc62a8511","text":"S2"}
+[293s]   m3 2 descendants (0 zombie) codex,scrapling-mcp
+[308s]   m3 2 descendants (0 zombie) codex,scrapling-mcp
+[323s]   m3 2 descendants (0 zombie) codex,scrapling-mcp
+[338s]   m3 2 descendants (0 zombie) codex,scrapling-mcp
+[356s] call 4 {"ok":true,"threadId":"01a253dc-9898-7133-aa5c-14885a28ec05","text":"S4"}
+[356s]   m4 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[371s]   m4 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[386s]   m4 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[401s]   m4 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[423s] call 5 {"ok":true,"threadId":"01a253dc-9898-7133-aa5c-14885a28ec05","text":"S4"}
+[423s]   m5 2 descendants (0 zombie) codex,scrapling-mcp
+[438s]   m5 2 descendants (0 zombie) codex,scrapling-mcp
+[452s]   m5 2 descendants (0 zombie) codex,scrapling-mcp
+[467s]   m5 2 descendants (0 zombie) codex,scrapling-mcp
+[485s] call 6 {"ok":true,"threadId":"01a253de-9337-7310-bcfe-32713ce06437","text":"S6."}
+[485s]   m6 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[500s]   m6 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[515s]   m6 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[530s]   m6 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[552s] call 7 {"ok":true,"threadId":"01a253de-9337-7310-bcfe-32713ce06437","text":"S6."}
+[552s]   m7 2 descendants (0 zombie) codex,scrapling-mcp
+[567s]   m7 2 descendants (0 zombie) codex,scrapling-mcp
+[581s]   m7 2 descendants (0 zombie) codex,scrapling-mcp
+[596s]   m7 2 descendants (0 zombie) codex,scrapling-mcp
+[615s] call 8 {"ok":true,"threadId":"01a253e0-8b5b-7b70-9eaa-f2467cfc2afc","text":"S8."}
+[615s]   m8 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[630s]   m8 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[645s]   m8 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[660s]   m8 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[681s] call 9 {"ok":true,"threadId":"01a253e0-8b5b-7b70-9eaa-f2467cfc2afc","text":"S8."}
+[681s]   m9 2 descendants (0 zombie) codex,scrapling-mcp
+[696s]   m9 2 descendants (0 zombie) codex,scrapling-mcp
+[711s]   m9 2 descendants (0 zombie) codex,scrapling-mcp
+[726s]   m9 2 descendants (0 zombie) codex,scrapling-mcp
+[744s] call 10 {"ok":true,"threadId":"01a253e2-8658-7073-8913-5c51f7ea14ef","text":"S10"}
+[744s]   m10 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[759s]   m10 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[774s]   m10 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[789s]   m10 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[811s] call 11 {"ok":true,"threadId":"01a253e2-8658-7073-8913-5c51f7ea14ef","text":"S10"}
+[811s]   m11 2 descendants (0 zombie) codex,scrapling-mcp
+[826s]   m11 2 descendants (0 zombie) codex,scrapling-mcp
+[841s]   m11 2 descendants (0 zombie) codex,scrapling-mcp
+[856s]   m11 2 descendants (0 zombie) codex,scrapling-mcp
+[874s] call 12 {"ok":true,"threadId":"01a253e4-7f3d-7f21-8fb6-dddcdaace9a9","text":"S12."}
+[874s]   m12 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[889s]   m12 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[904s]   m12 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[918s]   m12 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[954s] call 13 {"ok":true,"threadId":"01a253e4-7f3d-7f21-8fb6-dddcdaace9a9","text":"S12."}
+[954s]   m13 2 descendants (0 zombie) codex,scrapling-mcp
+[969s]   m13 2 descendants (0 zombie) codex,scrapling-mcp
+[984s]   m13 2 descendants (0 zombie) codex,scrapling-mcp
+[1002s] call 14 {"ok":true,"threadId":"01a253e6-767d-7803-9ad8-5570f90f2c8e","text":"S14"}
+[1002s]   m14 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1017s]   m14 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1032s]   m14 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1047s]   m14 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1069s] call 15 {"ok":true,"threadId":"01a253e6-767d-7803-9ad8-5570f90f2c8e","text":"S14"}
+[1069s]   m15 2 descendants (0 zombie) codex,scrapling-mcp
+[1084s]   m15 2 descendants (0 zombie) codex,scrapling-mcp
+[1099s]   m15 2 descendants (0 zombie) codex,scrapling-mcp
+[1114s]   m15 2 descendants (0 zombie) codex,scrapling-mcp
+[1132s] call 16 {"ok":true,"threadId":"01a253e8-7133-72b0-b36c-90ee651f676e","text":"S16"}
+[1132s]   m16 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1147s]   m16 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1162s]   m16 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1177s]   m16 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1199s] call 17 {"ok":true,"threadId":"01a253e8-7133-72b0-b36c-90ee651f676e","text":"S16"}
+[1199s]   m17 2 descendants (0 zombie) codex,scrapling-mcp
+[1214s]   m17 2 descendants (0 zombie) codex,scrapling-mcp
+[1229s]   m17 2 descendants (0 zombie) codex,scrapling-mcp
+[1244s]   m17 2 descendants (0 zombie) codex,scrapling-mcp
+[1262s] call 18 {"ok":true,"threadId":"01a253ea-6c94-7980-9140-b41b9de5d71a","text":"S18"}
+[1262s]   m18 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1277s]   m18 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1292s]   m18 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1307s]   m18 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1329s] call 19 {"ok":true,"threadId":"01a253ea-6c94-7980-9140-b41b9de5d71a","text":"S18"}
+[1329s]   m19 2 descendants (0 zombie) codex,scrapling-mcp
+[1344s]   m19 2 descendants (0 zombie) codex,scrapling-mcp
+[1359s]   m19 2 descendants (0 zombie) codex,scrapling-mcp
+[1374s]   m19 2 descendants (0 zombie) codex,scrapling-mcp
+[1392s] call 20 {"ok":true,"threadId":"01a253ec-65de-74c3-b317-c376124e81dd","text":"S20"}
+[1392s]   m20 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1407s]   m20 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1422s]   m20 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1437s]   m20 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1459s] call 21 {"ok":true,"threadId":"01a253ec-65de-74c3-b317-c376124e81dd","text":"S20"}
+[1459s]   m21 2 descendants (0 zombie) codex,scrapling-mcp
+[1474s]   m21 2 descendants (0 zombie) codex,scrapling-mcp
+[1489s]   m21 2 descendants (0 zombie) codex,scrapling-mcp
+[1504s]   m21 2 descendants (0 zombie) codex,scrapling-mcp
+[1522s] call 22 {"ok":true,"threadId":"01a253ee-6282-7882-80fc-ce4d9b5d643e","text":"S22"}
+[1522s]   m22 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1537s]   m22 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1552s]   m22 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1567s]   m22 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1588s] call 23 {"ok":true,"threadId":"01a253ee-6282-7882-80fc-ce4d9b5d643e","text":"S22"}
+[1588s]   m23 2 descendants (0 zombie) codex,scrapling-mcp
+[1603s]   m23 2 descendants (0 zombie) codex,scrapling-mcp
+[1618s]   m23 2 descendants (0 zombie) codex,scrapling-mcp
+[1633s]   m23 2 descendants (0 zombie) codex,scrapling-mcp
+[1651s] call 24 {"ok":true,"threadId":"01a253f0-5bcb-7202-b777-5902600c4d81","text":"S24."}
+[1651s]   m24 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1666s]   m24 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1681s]   m24 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1696s]   m24 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1718s] call 25 {"ok":true,"threadId":"01a253f0-5bcb-7202-b777-5902600c4d81","text":"S24."}
+[1718s]   m25 2 descendants (0 zombie) codex,scrapling-mcp
+[1733s]   m25 2 descendants (0 zombie) codex,scrapling-mcp
+[1748s]   m25 2 descendants (0 zombie) codex,scrapling-mcp
+[1763s]   m25 2 descendants (0 zombie) codex,scrapling-mcp
+[1781s] call 26 {"ok":true,"threadId":"01a253f2-5707-7c33-8581-45b2abdc22ef","text":"S26"}
+[1781s]   m26 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1796s]   m26 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1811s]   m26 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1826s]   m26 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1847s] call 27 {"ok":true,"threadId":"01a253f2-5707-7c33-8581-45b2abdc22ef","text":"S26"}
+[1847s]   m27 8 descendants (0 zombie) MainThread,MainThread,codex,npm,npm,scrapling-mcp,sh,sh
+[1862s]   m27 8 descendants (0 zombie) MainThread,MainThread,codex,npm,npm,scrapling-mcp,sh,sh
+[1877s]   m27 8 descendants (0 zombie) MainThread,MainThread,codex,npm,npm,scrapling-mcp,sh,sh
+[1892s]   m27 8 descendants (0 zombie) MainThread,MainThread,codex,npm,npm,scrapling-mcp,sh,sh
+[1912s] call 28 {"ok":true,"threadId":"01a253f4-4f90-7ab0-9ffc-b70c52bcaf7d","text":"S28"}
+[1912s]   m28 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1927s]   m28 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1942s]   m28 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1957s]   m28 3 descendants (0 zombie) MainThread,codex,scrapling-mcp
+[1978s] call 29 {"ok":true,"threadId":"01a253f4-4f90-7ab0-9ffc-b70c52bcaf7d","text":"S28"}
+[1978s]   m29 2 descendants (0 zombie) codex,scrapling-mcp
+[1993s]   m29 2 descendants (0 zombie) codex,scrapling-mcp
+[2008s]   m29 2 descendants (0 zombie) codex,scrapling-mcp
+[2023s]   m29 2 descendants (0 zombie) codex,scrapling-mcp
+[2053s] drain 1 descendants (0 zombie) codex
+[2068s] drain 1 descendants (0 zombie) codex
+[2083s] drain 1 descendants (0 zombie) codex
+[2098s] drain 1 descendants (0 zombie) codex
+[2113s] drain 1 descendants (0 zombie) codex
+[2128s] drain 1 descendants (0 zombie) codex
+[2142s] drain 1 descendants (0 zombie) codex
+[2157s] drain 1 descendants (0 zombie) codex
+[2172s] drain 1 descendants (0 zombie) codex
+[2187s] drain 1 descendants (0 zombie) codex
+[2187s] final 1 descendants (0 zombie) codex
+[2187s] RESULT baseline=1 max=8 medians=3/3 final=1 zombies=0 failures=0 PASS

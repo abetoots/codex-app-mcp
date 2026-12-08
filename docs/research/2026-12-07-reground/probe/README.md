@@ -32,3 +32,15 @@ Not covered:
 Since this run, the script's verdict also requires that the second half's median count is no higher than the first half's (this run: 3 and 3; its peak of 9 was the brief spike described below), and it exits 1 on FAIL. A failed warm-up call also fails the run, and a call counts as answered only if its reply carries the token it was asked to repeat. Every call is sampled at least once, and both halves must have samples. One limit remains: the baseline is taken after the warm-up, so a process the warm-up itself leaked counts as baseline.
 
 The one failure, call 25, was a `codex-reply` that hit the 120 s timeout. Every reply came 63.4–63.6 s after its thread's previous turn, so every reply resumed a thread app-server had just unloaded, and 14 of 15 answered normally. Codex's own log (`~/.codex/logs_2.sqlite`) shows the failed reply reaching the same point as the healthy ones: unload at 01:13:32–34, resume at 01:13:35–36, turn input dispatched at 01:13:37. After that, the healthy replies get model stream events (`codex_core::stream_events_utils`) within about a second. The failed one got none until the bridge's interrupt at 01:15:36. So this was a model request that stalled upstream, not the bridge and not the unload race. The bridge handled it as designed: it interrupted at the deadline, returned `interrupted` ("turn was interrupted after timeout"), and the next calls worked.
+
+## The soak again, on the reviewed code (2026-12-08, 11f7512)
+
+The same script, re-run after the gauntlet's cancellation, hold and stdout-decoding changes, with its stricter verdict. It also now finds `dist/index.js` from its own location, so `<cwd>` can be any directory. Log: [soak-11f7512.log](soak-11f7512.log).
+
+| Check | Result |
+|---|---|
+| Processes back at baseline after the run | Yes: baseline 1 (app-server), final 1, no zombies. |
+| No growth over 30 minutes | Yes: median 3 in both halves; peak 8. |
+| Calls answered | 30 of 30, plus the warm-up, each with its token. |
+
+Verdict: PASS, exit 0.
