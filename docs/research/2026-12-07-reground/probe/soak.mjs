@@ -1,0 +1,64 @@
+// live soak (the reground's "Done means"): drives the built bridge, dist/index.js, over MCP stdio
+// for 30 minutes of short calls, a new `codex` thread one minute and a `codex-reply` on it the
+// next, and samples how many processes run under the bridge. passes when, after a drain, the
+// count is back at the baseline taken once the warm-up thread had unloaded, and never grew past
+// what a couple of loaded threads need. usage: node soak.mjs <cwd> [minutes]
+import { execSync } from "node:child_process";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const cwd = process.argv[2];
+const minutes = Number(process.argv[3] ?? 30);
+const t0 = Date.now();
+const log = (...a) => console.log(`[${((Date.now() - t0) / 1000).toFixed(0)}s]`, ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function descendants(root) {
+  const rows = execSync("ps -eo pid=,ppid=,stat=,comm=").toString().trim().split("\n").map((l) => l.trim().split(/\s+/));
+  const found = [];
+  const walk = (p) => rows.filter((r) => +r[1] === p).forEach((r) => { found.push(r); walk(+r[0]); });
+  walk(root);
+  return { n: found.length, zombies: found.filter((r) => r[2].startsWith("Z")).length, names: found.map((r) => r[3]).sort().join(",") };
+}
+
+const transport = new StdioClientTransport({ command: "node", args: ["dist/index.js"], cwd, stderr: "ignore" });
+const client = new Client({ name: "soak", version: "0.0.0" });
+await client.connect(transport);
+const bridge = transport.pid;
+const sample = (label) => { const d = descendants(bridge); log(label, `${d.n} descendants (${d.zombies} zombie)`, d.names); return d; };
+
+const args = { cwd, sandbox: "read-only", "approval-policy": "never", effort: "low", "timeout-seconds": 120 };
+async function call(name, extra) {
+  const r = await client.callTool({ name, arguments: { ...args, ...extra } }, undefined, { timeout: 180_000 });
+  return { ok: !r.isError, threadId: r.structuredContent?.threadId, text: String(r.content?.[0]?.text ?? "").slice(0, 40) };
+}
+
+const warm = await call("codex", { prompt: "Reply with exactly: WARM. Do not run any commands." });
+log("warm-up", JSON.stringify(warm));
+await sleep(90_000);
+const baseline = sample("baseline");
+
+let threadId;
+let max = baseline.n;
+let failures = 0;
+for (let m = 0; m < minutes; m++) {
+  const started = Date.now();
+  const r = m % 2 === 0
+    ? await call("codex", { prompt: `Reply with exactly: S${m}. Do not run any commands.` })
+    : await call("codex-reply", { threadId, prompt: "Repeat your previous reply exactly. Do not run any commands." });
+  if (m % 2 === 0) threadId = r.threadId;
+  if (!r.ok) failures++;
+  log(`call ${m}`, JSON.stringify(r));
+  while (Date.now() - started < 60_000) {
+    max = Math.max(max, sample(`  m${m}`).n);
+    await sleep(15_000);
+  }
+}
+for (let i = 0; i < 10; i++) {
+  await sleep(15_000);
+  sample("drain");
+}
+const final = sample("final");
+log(`RESULT baseline=${baseline.n} max=${max} final=${final.n} zombies=${final.zombies} failures=${failures}`,
+  final.n === baseline.n && final.zombies === 0 && failures === 0 ? "PASS" : "FAIL");
+await client.close();

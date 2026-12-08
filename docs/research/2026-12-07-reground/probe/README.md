@@ -18,3 +18,15 @@ Not covered:
 ## The fix, live (2026-12-07)
 
 [live-drain.mjs](live-drain.mjs) drives the built `TurnRunner` against codex-cli 0.174.0: three threads with one short turn each, then a reply on the first thread inside its 60 s idle window (26 s after its release in the logged run). Each thread answered correctly. The reply resumed inside the idle window and recalled its earlier answer. Every thread sent `thread/closed` about 60 s after its last turn, and the app-server's descendants fell to 0 with no zombies. Log: [live-drain.log](live-drain.log). The descendant count stayed at 7 while all three threads were loaded, rather than growing per thread, so app-server appears to share some children across threads.
+
+## 30-minute soak through the real bridge (2026-12-08)
+
+[soak.mjs](soak.mjs) drives the built `dist/index.js` over MCP stdio, as Claude Code does, so every thread gets its delegation ticket and `claude` delegate. A warm-up call, then a 90 s wait for that thread to unload, gives the baseline. Then for 30 minutes it makes one call a minute: a new `codex` thread, then a `codex-reply` on it. Every 15 s it counts the processes under the bridge. Log: [soak.log](soak.log).
+
+| Check | Result |
+|---|---|
+| Processes back at baseline after the run | Yes: baseline 1 (app-server), final 1, no zombies. |
+| No growth over 30 minutes | Yes: 2–3 processes for the whole run, except 4 samples at 9 right after the timed-out call below, while that thread was still loaded and the next thread's MCP servers were starting. |
+| Calls answered | 30 of 31. The script prints FAIL because of the one timeout. |
+
+The one failure, call 25, was a `codex-reply` that hit the 120 s timeout. Every reply came 63.4–63.6 s after its thread's previous turn, so every reply resumed a thread app-server had just unloaded, and 14 of 15 answered normally. Codex's own log (`~/.codex/logs_2.sqlite`) shows the failed reply reaching the same point as the healthy ones: unload at 01:13:32–34, resume at 01:13:35–36, turn input dispatched at 01:13:37. After that, the healthy replies get model stream events (`codex_core::stream_events_utils`) within about a second. The failed one got none until the bridge's interrupt at 01:15:36. So this was a model request that stalled upstream, not the bridge and not the unload race. The bridge handled it as designed: it interrupted at the deadline, returned `interrupted` ("turn was interrupted after timeout"), and the next calls worked.
