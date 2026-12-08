@@ -31,6 +31,11 @@ interface Session {
 export function createLazyTurnRunner(options: LazyTurnRunnerOptions): TurnRunnerLike {
   let session: Session | undefined;
   let spawning: Promise<Session> | undefined;
+  // each thread's settings from ensureThread, handed to whichever runner runs its turn: a respawn
+  // between the two calls would otherwise leave the new runner unable to resume the thread.
+  // shortcut: one small entry per thread replied to, kept for the process's life; prune if a
+  // bridge ever serves thousands of threads
+  const ensured = new Map<string, ThreadSettings>();
 
   function spawn(): Promise<Session> {
     const promise = (async (): Promise<Session> => {
@@ -67,6 +72,10 @@ export function createLazyTurnRunner(options: LazyTurnRunnerOptions): TurnRunner
   }
 
   async function getRunner(): Promise<TurnRunner> {
+    // an app-server shutting down after a lost transport takes no new work: wait for its exit,
+    // which drops the session, then spawn a fresh one
+    const current = session;
+    if (current?.client.isShuttingDown()) await new Promise<void>((resolve) => current.client.onExit(() => resolve()));
     if (session) return session.runner;
     const active = spawning ?? spawn();
     const next = await active;
@@ -79,16 +88,24 @@ export function createLazyTurnRunner(options: LazyTurnRunnerOptions): TurnRunner
       return runner.startThread(startOptions);
     },
     async ensureThread(threadId: string, settings: ThreadSettings) {
+      ensured.set(threadId, settings);
       const runner = await getRunner();
       return runner.ensureThread(threadId, settings);
     },
     async runTurn(threadId: string, prompt: string, runOptions?: RunTurnOptions) {
       const runner = await getRunner();
+      const settings = ensured.get(threadId);
+      // a no-op for a runner that already holds the thread
+      if (settings !== undefined) await runner.ensureThread(threadId, settings);
       return runner.runTurn(threadId, prompt, runOptions);
     },
     async supportedEfforts(target: { model?: string; threadId?: string }) {
       const runner = await getRunner();
       return runner.supportedEfforts(target);
+    },
+    async discardThread(threadId: string) {
+      const runner = await getRunner();
+      return runner.discardThread(threadId);
     },
   };
 }

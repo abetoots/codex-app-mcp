@@ -352,6 +352,13 @@ export class TurnRunner {
     });
   }
 
+  // forgets a thread and unsubscribes it, for one whose id was never handed back to a caller
+  async discardThread(threadId: string): Promise<void> {
+    this.knownThreadIds.delete(threadId);
+    this.threadSettings.delete(threadId);
+    this.unsubscribe(threadId);
+  }
+
   private releaseIfIdle(threadId: string, tail: Promise<unknown>): void {
     if (this.threadLocks.get(threadId) !== tail) return;
     this.threadLocks.delete(threadId);
@@ -413,19 +420,14 @@ export class TurnRunner {
         reject(err);
       };
 
-      disposers.push(
-        this.client.on(SERVER_NOTIFICATIONS.itemCompleted, (params) => {
-          // turnId is read here (not captured at registration time) so this listener tracks
-          // whichever turn is currently expected -- undefined until turn/start's response
-          // resolves, which per the protocol's request/response-then-notification ordering is
-          // always before any genuine notification for this turn can arrive.
-          const message = extractAgentMessage(params, threadId, turnId);
-          if (message) messages.push(message);
-        }),
-      );
-
-      disposers.push(
-        this.client.on(SERVER_NOTIFICATIONS.turnCompleted, (params) => {
+      // turnId is read in each handler (not captured at registration time) so it tracks whichever
+      // turn is currently expected; until turn/start's reply names it, nothing matches, and the
+      // events wait in `early` below
+      const onItemCompleted = (params: unknown): void => {
+        const message = extractAgentMessage(params, threadId, turnId);
+        if (message) messages.push(message);
+      };
+      const onTurnCompleted = (params: unknown): void => {
           const turn = extractCompletedTurn(params, threadId, turnId);
           if (!turn) return;
           // a failed or interrupted turn keeps what Codex had answered so far, and upstream's
@@ -441,8 +443,9 @@ export class TurnRunner {
             declinedRequests,
             upstreamErrors,
           });
-        }),
-      );
+      };
+      disposers.push(this.client.on(SERVER_NOTIFICATIONS.itemCompleted, onItemCompleted));
+      disposers.push(this.client.on(SERVER_NOTIFICATIONS.turnCompleted, onTurnCompleted));
 
       // a bare `error` notification (willRetry true or false) is never terminal by itself in
       // the app-server v2 schema -- a turn only ends via turn/completed, which reports
@@ -450,12 +453,11 @@ export class TurnRunner {
       // it IS captured, though (see extractUpstreamError) rather than discarded: it's the one
       // piece of evidence app-server sends when a turn later completes successfully but with no
       // text, and retries just keep the turn running until turn/completed arrives regardless.
-      disposers.push(
-        this.client.on(SERVER_NOTIFICATIONS.error, (params) => {
-          const upstreamError = extractUpstreamError(params, threadId, turnId);
-          if (upstreamError) upstreamErrors.push(upstreamError);
-        }),
-      );
+      const onError = (params: unknown): void => {
+        const upstreamError = extractUpstreamError(params, threadId, turnId);
+        if (upstreamError) upstreamErrors.push(upstreamError);
+      };
+      disposers.push(this.client.on(SERVER_NOTIFICATIONS.error, onError));
 
       disposers.push(this.client.onExit((err: AppServerExited) => fail(err)));
 
@@ -486,13 +488,21 @@ export class TurnRunner {
       disposers.push(() => options.signal?.removeEventListener("abort", onAbort));
 
       let lateTurnEnded: Promise<void> | undefined;
-      // a turn can end before its turn/start reply arrives (upstream openai/codex#44400); a late
-      // reply then finds its turn already over, with nothing to interrupt or wait for
-      const endedBeforeAck = new Set<string>();
-      const stopNoting = this.client.on(SERVER_NOTIFICATIONS.turnCompleted, (params) => {
-        const p = params as { threadId?: string; turn?: { id?: string } };
-        if (turnId === undefined && p?.threadId === threadId && p.turn?.id !== undefined) endedBeforeAck.add(p.turn.id);
-      });
+      // a turn's events can arrive before its turn/start reply (upstream openai/codex#44400). they
+      // are kept until the reply names the turn: replayed if the call is still waiting, or, for a
+      // reply after the deadline, telling whether the turn is already over (nothing to interrupt)
+      const early: Array<[(params: unknown) => void, unknown]> = [];
+      const stopBuffering = (
+        [
+          [SERVER_NOTIFICATIONS.itemCompleted, onItemCompleted],
+          [SERVER_NOTIFICATIONS.turnCompleted, onTurnCompleted],
+          [SERVER_NOTIFICATIONS.error, onError],
+        ] as const
+      ).map(([method, handle]) =>
+        this.client.on(method, (params) => {
+          if (turnId === undefined) early.push([handle, params]);
+        }),
+      );
       const started = this.client
         .request<{ turn: { id: string } }>(
           CLIENT_REQUESTS.turnStart,
@@ -516,7 +526,11 @@ export class TurnRunner {
             if (held !== undefined && options.model !== undefined) held.model = options.model;
             // acknowledged after the deadline: the caller already has its result, so stop the
             // turn, and hold the thread until it has ended
-            if (settled && !endedBeforeAck.has(turnId)) lateTurnEnded = this.stopLateTurn(threadId, turnId);
+            if (!settled) {
+              for (const [handle, params] of early) handle(params);
+            } else if (!early.some(([handle, params]) => handle === onTurnCompleted && extractCompletedTurn(params, threadId, turnId))) {
+              lateTurnEnded = this.stopLateTurn(threadId, turnId);
+            }
           },
         )
         .then(
@@ -525,7 +539,7 @@ export class TurnRunner {
         );
       this.pendingStarts.set(threadId, started);
       void started.then(() => {
-        stopNoting();
+        for (const stop of stopBuffering) stop();
         if (this.pendingStarts.get(threadId) === started) this.pendingStarts.delete(threadId);
       });
     });

@@ -215,6 +215,12 @@ export class AppServerClient {
     return () => this.exitHandlers.delete(handler);
   }
 
+  // true from a lost transport until the child's exit: it can't take new work, and onExit() says
+  // when it is gone
+  isShuttingDown(): boolean {
+    return this.lost && !this.exited;
+  }
+
   // stops the child: SIGTERM, then SIGKILL if it is still there after a grace. onExit() reports
   // when it is actually gone
   close(): void {
@@ -230,7 +236,7 @@ export class AppServerClient {
   }
 
   private sendRequest<T>(method: string, params?: unknown, onSettled?: (result: T) => void): Promise<T> {
-    if (this.exited) return Promise.reject(new AppServerExited(null, null));
+    if (this.exited) return Promise.reject(this.downError ?? new AppServerExited(null, null));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, {

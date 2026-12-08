@@ -155,6 +155,52 @@ describe("createLazyTurnRunner", () => {
     expect(firstAliveAtRespawn).toBe(false);
   });
 
+  it("a thread's ensureThread settings survive a respawn between ensureThread and runTurn", async () => {
+    const logFile = join(mkdtempSync(join(tmpdir(), "index-test-")), "app-server.log");
+    const made: AppServerClient[] = [];
+    const lazy = createLazyTurnRunner({
+      createClient: () => {
+        made.push(makeClient("binding-log", { FAKE_LOG: logFile }));
+        return made[made.length - 1];
+      },
+    });
+    await lazy.ensureThread("old", { cwd: "/tmp/x", approvalPolicy: "never", sandbox: "read-only" });
+    await new Promise<void>((r) => {
+      made[0].onExit(() => r());
+      made[0].close();
+    });
+
+    expect((await lazy.runTurn("old", "hi")).text).toBe("hi");
+
+    expect(made).toHaveLength(2);
+    const methods = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).method).filter((m: string) => m !== "test/env");
+    expect(methods).toEqual(["thread/resume", "turn/start", "thread/unsubscribe"]);
+  });
+
+  it("a call made while the app-server is shutting down after a lost transport waits for it, then respawns", async () => {
+    // answers initialize, closes stdout, then lingers ignoring SIGTERM, so it takes the full
+    // escalation to SIGKILL to go
+    const script = `trap '' TERM; read -r line; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; exec 1>&-; while :; do sleep 0.05; done`;
+    let spawnCount = 0;
+    const lazy = createLazyTurnRunner({
+      createClient: () => {
+        spawnCount++;
+        if (spawnCount > 1) return makeClient("happy");
+        const lost = new AppServerClient({ command: "/bin/sh", args: ["-c", script] });
+        clients.push(lost);
+        return lost;
+      },
+    });
+    const first = lazy.startThread(readOnlySettings);
+    first.catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 100));
+
+    await expect(lazy.startThread(readOnlySettings)).resolves.toEqual({ threadId: "t1" });
+
+    await expect(first).rejects.toMatchObject({ name: "AppServerExited" });
+    expect(spawnCount).toBe(2);
+  });
+
   it("passes the stored settings, but no model, through to thread/resume, and beforeStart to the turn", async () => {
     const logFile = join(mkdtempSync(join(tmpdir(), "index-test-")), "app-server.log");
     const lazy = createLazyTurnRunner({ createClient: () => makeClient("binding-log", { FAKE_LOG: logFile }) });

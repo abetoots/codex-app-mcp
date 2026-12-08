@@ -296,6 +296,14 @@ describe("AppServerClient", () => {
     await expect(withTimeoutMs(queued, 2000)).rejects.toBeInstanceOf(AppServerExited);
   });
 
+  it("a request made after the child exited reports the child's own exit", async () => {
+    const client = new AppServerClient({ command: "/bin/sh", args: ["-c", "exit 7"] });
+    clients.push(client);
+    await new Promise<void>((r) => client.onExit(() => r()));
+
+    await expect(client.request(CLIENT_REQUESTS.threadRead, { threadId: "t" })).rejects.toMatchObject({ exitCode: 7 });
+  });
+
   it("queues requests issued before initialize() resolves and resolves them after the handshake", async () => {
     const client = tracked("happy");
     const initializePromise = client.initialize();

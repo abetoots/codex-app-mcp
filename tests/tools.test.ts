@@ -498,7 +498,7 @@ describe("codex-reply tool", () => {
     const result = await tool.handler({ ...defaultReplyInput, threadId: "old-thread" }, asExtra(fakeExtra()));
 
     expect(result.isError).toBe(true);
-    expect(result.structuredContent).toEqual({ threadId: "old-thread", errorText: "thread resume failed" });
+    expect(result.structuredContent).toEqual({ threadId: "old-thread", errorText: "thread resume failed", content: "thread resume failed" });
     expect((result.content[0] as { text: string }).text).toMatch(/thread resume failed/);
   });
 
@@ -509,7 +509,7 @@ describe("codex-reply tool", () => {
     const result = await tool.handler({ ...defaultReplyInput, threadId: "old-thread" }, asExtra(fakeExtra()));
 
     expect(result.isError).toBe(true);
-    expect(result.structuredContent).toEqual({ threadId: "old-thread", errorText: "turn start failed" });
+    expect(result.structuredContent).toEqual({ threadId: "old-thread", errorText: "turn start failed", content: "turn start failed" });
     expect((result.content[0] as { text: string }).text).toMatch(/turn start failed/);
   });
 });

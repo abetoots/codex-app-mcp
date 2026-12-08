@@ -22,6 +22,8 @@ export interface TurnRunnerLike {
   ensureThread(threadId: string, settings: ThreadSettings): Promise<void>;
   runTurn(threadId: string, prompt: string, options?: RunTurnOptions): Promise<TurnResult>;
   supportedEfforts(target: { model?: string; threadId?: string }): Promise<SupportedEfforts | undefined>;
+  // lets go of a thread nobody can use again (its id was never handed back)
+  discardThread(threadId: string): Promise<void>;
 }
 
 // rejects an effort the target model doesn't advertise, before any turn is sent -- codex would
@@ -367,6 +369,8 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
       try {
         await deps.bindings.save(binding);
       } catch (err) {
+        // the id is never handed back, so nothing could run a turn on the thread: let it go
+        await turnRunner.discardThread(startedId).catch(() => undefined);
         return buildRejectedResult(new Error(`could not save the thread binding: ${errorMessage(err)}`), undefined, notes);
       }
       threadId = startedId;
@@ -531,12 +535,7 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
       if (invalidEffort !== undefined) return buildRejectedResult(new Error(invalidEffort), threadId, []);
       // unlike `codex`, we always had an id -- it came from the caller, not from startThread --
       // so structuredContent.threadId is always present here, error or not.
-      const message = errorMessage(err);
-      return {
-        isError: true,
-        content: [{ type: "text", text: message }],
-        structuredContent: { threadId, errorText: message },
-      };
+      return buildRejectedResult(err, threadId, []);
     }
   };
 

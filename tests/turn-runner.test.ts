@@ -962,8 +962,14 @@ describe("an unacknowledged turn/start", () => {
   // when the scenario gets to them, so the file's own order can differ from the wire's
   const logged = (logFile: string): Line[] =>
     existsSync(logFile)
-      ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line).sort((x, y) => x.seq - y.seq)
+      ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line).filter((l) => l.seq !== undefined).sort((x, y) => x.seq - y.seq)
       : [];
+  // one thread's requests after its thread/start (which names no thread yet), plus the fake's own
+  // turn-ended marker, in arrival order
+  const onThread = (logFile: string, threadId: string): string[] =>
+    logged(logFile)
+      .filter((l) => l.method === "test/turnEnded" || l.params?.threadId === threadId)
+      .map((l) => (l.method === "turn/start" ? `turn/start ${(l.params.input as Array<{ text: string }>)[0].text}` : l.method));
   const methods = (logFile: string): string[] =>
     logged(logFile).map((l) => l.method).filter((m) => m.startsWith("turn/") || m === "thread/unsubscribe");
 
@@ -1013,6 +1019,18 @@ describe("an unacknowledged turn/start", () => {
     ]);
   });
 
+  it("a turn that answers and ends before its acknowledgement, within the deadline, returns its answer", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    writeFileSync(`${logFile}.ack`, "");
+
+    const result = await withTimeout(runner.runTurn(threadId, "noack-done answer", { timeoutMs: 1500 }), 1000, "runTurn");
+
+    expect(result).toMatchObject({ status: "completed", turnId: "u1", text: "noack-done answer" });
+    expect(methods(logFile)).not.toContain("turn/interrupt");
+  });
+
   it("a late acknowledgement for a turn that already ended frees the thread at once, with no interrupt", async () => {
     const logFile = newLog();
     const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
@@ -1041,6 +1059,84 @@ describe("an unacknowledged turn/start", () => {
     client.close();
 
     await expect(withTimeout(next, 2000, "next turn")).rejects.toMatchObject({ name: "AppServerExited" });
+  });
+
+  it("while one thread is held, another thread runs and is released, and its turn's end doesn't free the hold", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const a = (await runner.startThread(readOnlySettings)).threadId;
+    const b = (await runner.startThread(readOnlySettings)).threadId;
+    await runner.runTurn(a, "noack-run", { timeoutMs: 100 });
+    const queued = runner.runTurn(a, "a2");
+
+    // before the late acknowledgement: thread b runs and is released while a is held
+    expect((await withTimeout(runner.runTurn(b, "b1"), 2000, "b1")).text).toBe("b1");
+    await vi.waitFor(() => expect(onThread(logFile, b)).toContain("thread/unsubscribe"), { timeout: 2000 });
+    expect(onThread(logFile, a)).toEqual(["turn/start noack-run"]);
+    // after it, while a's interrupted turn takes 200 ms to end: b's turn ends, a stays held
+    writeFileSync(`${logFile}.ack`, "");
+    await vi.waitFor(() => expect(onThread(logFile, a)).toContain("turn/interrupt"), { timeout: 2000 });
+    expect((await withTimeout(runner.runTurn(b, "b2"), 2000, "b2")).text).toBe("b2");
+
+    expect((await withTimeout(queued, 3000, "a2")).text).toBe("a2");
+    expect(onThread(logFile, a).filter((m) => m !== "thread/unsubscribe" && m !== "thread/resume")).toEqual([
+      "turn/start noack-run",
+      "turn/interrupt",
+      "test/turnEnded",
+      "turn/start a2",
+    ]);
+  });
+
+  it("another turn on the held thread ending doesn't free the hold", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "noack-run-stray", { timeoutMs: 100 });
+    const queued = runner.runTurn(threadId, "a2");
+
+    writeFileSync(`${logFile}.ack`, "");
+
+    expect((await withTimeout(queued, 3000, "a2")).text).toBe("a2");
+    expect(onThread(logFile, threadId).filter((m) => m !== "thread/unsubscribe")).toEqual(["turn/start noack-run-stray", "turn/interrupt", "test/turnEnded", "turn/start a2"]);
+  });
+
+  it("a held thread that was resumed is released only after its late turn has ended", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "a");
+    await vi.waitFor(() => expect(onThread(logFile, threadId)).toContain("thread/unsubscribe"), { timeout: 2000 });
+    await runner.runTurn(threadId, "noack-run", { timeoutMs: 100 });
+    await new Promise((r) => setTimeout(r, 200));
+
+    writeFileSync(`${logFile}.ack`, "");
+
+    await vi.waitFor(() => expect(onThread(logFile, threadId).filter((m) => m === "thread/unsubscribe")).toHaveLength(2), { timeout: 3000 });
+    expect(onThread(logFile, threadId).slice(2)).toEqual(["thread/resume", "turn/start noack-run", "turn/interrupt", "test/turnEnded", "thread/unsubscribe"]);
+  });
+
+  it("a late acknowledgement still records the model its turn switched to, for later effort checks", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "noack-run", { timeoutMs: 100, model: "mB" });
+
+    writeFileSync(`${logFile}.ack`, "");
+    await vi.waitFor(() => expect(onThread(logFile, threadId)).toContain("test/turnEnded"), { timeout: 3000 });
+
+    // the fake lists only m1: an effort check against mB finds nothing to check against
+    expect(await runner.supportedEfforts({ threadId })).toBeUndefined();
+  });
+
+  it("the deadline's result keeps the answer received so far", async () => {
+    const logFile = newLog();
+    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
+    const { threadId } = await runner.startThread(readOnlySettings);
+
+    const result = await withTimeout(runner.runTurn(threadId, "hold-said", { timeoutMs: 150 }), 2000, "runTurn");
+
+    expect(result).toMatchObject({ status: "interrupted", turnId: "u1", text: "so far" });
+    writeFileSync(`${logFile}.release`, "");
   });
 
   it("a late acknowledgement with nothing queued is interrupted, and the thread then released", async () => {

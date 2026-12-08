@@ -109,7 +109,7 @@ afterEach(async () => {
 });
 
 // a fresh app-server child + runner + tools over env's store: calling it again is a "restart"
-async function boot(env: Env) {
+async function boot(env: Env, bindings: BindingStore = new BindingStore(env.stateDir)) {
   const client = new AppServerClient({
     command: process.execPath,
     args: [fakeServerPath],
@@ -119,7 +119,7 @@ async function boot(env: Env) {
   await client.initialize();
   const runner = new TurnRunner(client);
   // a fresh store each boot, so nothing but the files on disk survives a restart
-  const deps = { bindings: new BindingStore(env.stateDir), grants: env.grants };
+  const deps = { bindings, grants: env.grants };
   return { codex: createCodexTool(runner, deps), reply: createCodexReplyTool(runner, deps) };
 }
 
@@ -780,6 +780,33 @@ describe("codex-reply thread binding", () => {
     expect(result.isError).toBeFalsy();
     const resumes = calls(env, "thread/resume");
     expect(resumes[resumes.length - 1].params.model).toBeUndefined();
+  });
+
+  it("a thread whose binding can't be saved is let go, since its id is never handed back", async () => {
+    const env = makeEnv();
+    class FailingStore extends BindingStore {
+      override async save(): Promise<void> {
+        throw new Error("disk full");
+      }
+    }
+    const { codex } = await boot(env, new FailingStore(env.stateDir));
+
+    const result = await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain("could not save the thread binding");
+    await waitFor(() => calls(env, "thread/unsubscribe").length === 1, "the unsaved thread's release");
+    expect(calls(env, "thread/unsubscribe")[0].params).toEqual({ threadId: "t1" });
+  });
+
+  it("codex-reply's error result mirrors its text in structuredContent.content", async () => {
+    const env = makeEnv();
+    const { reply } = await boot(env);
+
+    const result = await reply.handler({ ...replyInput, threadId: "t-unknown" }, extra);
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ content: textOf(result), threadId: "t-unknown" });
   });
 
   it("a rejected model change is not persisted", async () => {
