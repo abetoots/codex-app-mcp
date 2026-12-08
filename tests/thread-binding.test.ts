@@ -193,6 +193,27 @@ describe("delegation tickets", () => {
     expect(calls(env, "thread/start")).toHaveLength(0);
   });
 
+  it("issues no ticket and starts no thread for a call cancelled during its grant check", async () => {
+    const env = makeEnv();
+    const helper = join(env.dir, "ticket-helper.mjs");
+    copyFileSync(fakeTicketSource, helper);
+    chmodSync(helper, 0o755);
+    vi.stubEnv("AI_DELEGATION_TICKET_HELPER", helper);
+    const cancel = new AbortController();
+    const check = env.grants.check.bind(env.grants);
+    vi.spyOn(env.grants, "check").mockImplementation(async (request) => {
+      cancel.abort();
+      return check(request);
+    });
+    const { codex } = await boot(env);
+
+    const result = await codex.handler({ ...codexInput, cwd: env.cwd }, { ...extra, signal: cancel.signal });
+
+    expect(result.isError).toBe(true);
+    expect(existsSync(join(env.dir, "tickets.log")) ? lines(join(env.dir, "tickets.log")) : []).toEqual([]);
+    expect(calls(env, "thread/start")).toHaveLength(0);
+  });
+
   it.each([
     ["missing field", { revision: undefined }],
     ["extra field", { extra: true }],
@@ -870,7 +891,9 @@ describe("codex-reply thread binding", () => {
       second.reply.handler({ ...replyInput, threadId: "t1", model: "m2" }, extra),
     ]);
 
-    expect((await env.store.load("t1"))?.model).toBe("m2");
+    // the two calls can reach the queue in either order: the binding follows the turn that ran last
+    const turns = calls(env, "turn/start").filter((c) => c.params.threadId === "t1");
+    expect((await env.store.load("t1"))?.model).toBe(turns[turns.length - 1].params.model);
   });
 
   it.each([

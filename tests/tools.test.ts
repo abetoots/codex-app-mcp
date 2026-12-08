@@ -224,6 +224,26 @@ describe("codex tool", () => {
     expect(discardThread).toHaveBeenCalledWith("t1");
   });
 
+  it("a call cancelled during its binding save looks up no effort and lets go of its thread", async () => {
+    const runner = await makeRunner("happy");
+    const cancel = new AbortController();
+    const d = await deps();
+    const save = d.bindings.save.bind(d.bindings);
+    vi.spyOn(d.bindings, "save").mockImplementation(async (binding) => {
+      await save(binding);
+      cancel.abort();
+    });
+    const supportedEfforts = vi.spyOn(runner, "supportedEfforts");
+    const discardThread = vi.spyOn(runner, "discardThread");
+    const tool = createCodexTool(runner, d);
+
+    const result = await tool.handler({ ...defaultCodexInput, effort: "low" }, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(result.isError).toBe(true);
+    expect(supportedEfforts).not.toHaveBeenCalled();
+    expect(discardThread).toHaveBeenCalledWith("t1");
+  });
+
   it("a call cancelled during a check that finds its effort invalid lets go of its thread", async () => {
     const runner = await makeRunner("happy");
     const cancel = new AbortController();
@@ -501,6 +521,31 @@ describe("codex-reply tool", () => {
     expect((result.content[0] as { text: string }).text).toMatch(/no text|stale|empty/i);
     expect(result.structuredContent).toMatchObject({ threadId: "old-thread", status: "completed" });
     expect(typeof (result.structuredContent as { errorText?: unknown }).errorText).toBe("string");
+  });
+
+  it.each(["binding load", "grant check"])("a call cancelled during its %s goes no further", async (step) => {
+    const runner = await makeRunner("resume-then-turn");
+    const d = await deps(...REPLY_THREADS);
+    const cancel = new AbortController();
+    const load = d.bindings.load.bind(d.bindings);
+    const check = d.grants.check.bind(d.grants);
+    vi.spyOn(d.bindings, "load").mockImplementation(async (id) => {
+      if (step === "binding load") cancel.abort();
+      return load(id);
+    });
+    const checkSpy = vi.spyOn(d.grants, "check").mockImplementation(async (request) => {
+      if (step === "grant check") cancel.abort();
+      return check(request);
+    });
+    const ensureThread = vi.spyOn(runner, "ensureThread");
+    const tool = createCodexReplyTool(runner, d);
+
+    const result = await tool.handler({ ...defaultReplyInput, threadId: "old-thread" }, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ errorText: "cancelled by the caller" });
+    expect(checkSpy).toHaveBeenCalledTimes(step === "grant check" ? 1 : 0);
+    expect(ensureThread).not.toHaveBeenCalled();
   });
 
   it("a call already cancelled checks no grant and touches no thread", async () => {

@@ -313,6 +313,8 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
     } catch (err) {
       return buildRejectedResult(err, undefined, []);
     }
+    // no ticket for a thread a cancelled call won't start
+    if (extra.signal?.aborted) return buildRejectedResult(new Error(CANCELLED_TEXT), undefined, []);
 
     const notes: string[] = [];
     let ticketId: string | undefined;
@@ -389,6 +391,11 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
         return buildRejectedResult(new Error(`could not save the thread binding: ${errorMessage(err)}`), undefined, notes);
       }
       threadId = startedId;
+      // cancelled during the save: no effort lookup for a thread nobody will see
+      if (extra.signal?.aborted) {
+        abandonIfCancelled();
+        return buildRejectedResult(new Error(CANCELLED_TEXT), threadId, notes);
+      }
 
       // checked against the thread's actual model (thread/read), since without an explicit
       // `model` the default comes from the codex config, which this server can't see. the thread
@@ -505,6 +512,7 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
         binding = undefined;
       }
       if (!binding) throw new Error(NO_BINDING_TEXT);
+      if (extra.signal?.aborted) throw new Error(CANCELLED_TEXT);
       const bound = binding;
       if (input.cwd !== undefined && realPath(input.cwd) !== bound.cwd) {
         throw new Error("cwd differs from the directory this thread was started in. Nothing was sent to Codex.");
@@ -519,6 +527,7 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
         boundProject: bound.project,
       };
       await allowedDecision(deps, resumeRequest, bound.effectiveHash);
+      if (extra.signal?.aborted) throw new Error(CANCELLED_TEXT);
 
       await turnRunner.ensureThread(threadId, {
         cwd: bound.cwd,

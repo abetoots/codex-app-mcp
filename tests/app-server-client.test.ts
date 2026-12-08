@@ -296,6 +296,23 @@ describe("AppServerClient", () => {
     await expect(withTimeoutMs(queued, 2000)).rejects.toBeInstanceOf(AppServerExited);
   });
 
+  it("a multi-byte character split across two stdout chunks arrives intact", async () => {
+    // one notification, written in two chunks cut inside the first character of the text
+    const script = `
+      const bytes = Buffer.from(JSON.stringify({ jsonrpc: "2.0", method: "test/text", params: { text: "修复完成 — ok" } }) + "\\n");
+      const cut = bytes.indexOf(Buffer.from("修")) + 1;
+      process.stdout.write(bytes.subarray(0, cut));
+      setTimeout(() => process.stdout.write(bytes.subarray(cut)), 50);
+      setTimeout(() => {}, 1000);
+    `;
+    const client = new AppServerClient({ command: process.execPath, args: ["-e", script] });
+    clients.push(client);
+
+    const text = await new Promise<unknown>((resolve) => client.on("test/text", (params) => resolve((params as { text: string }).text)));
+
+    expect(text).toBe("修复完成 — ok");
+  });
+
   it("a request made after the child exited reports the child's own exit", async () => {
     const client = new AppServerClient({ command: "/bin/sh", args: ["-c", "exit 7"] });
     clients.push(client);

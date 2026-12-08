@@ -1,8 +1,10 @@
 // live soak (the reground's "Done means"): drives the built bridge, dist/index.js, over MCP stdio
 // for 30 minutes of short calls, a new `codex` thread one minute and a `codex-reply` on it the
-// next, and samples how many processes run under the bridge. passes when every call answered,
+// next, and samples how many processes run under the bridge. passes when every call answered
+// (no error, and the reply carries the token it was asked for),
 // the count is back at the baseline after a drain (taken once the warm-up thread had unloaded),
-// with no zombies, and the second half's median count is no higher than the first half's: growth,
+// with no zombies, both halves were sampled (at least once per call), and the second half's median
+// count is no higher than the first half's: growth,
 // not a brief spike while one slow turn's thread stays loaded.
 // exits 1 on FAIL. usage: node soak.mjs <cwd> [minutes]
 import { execSync } from "node:child_process";
@@ -34,6 +36,8 @@ async function call(name, extra) {
   const r = await client.callTool({ name, arguments: { ...args, ...extra } }, undefined, { timeout: 180_000 });
   return { ok: !r.isError, threadId: r.structuredContent?.threadId, text: String(r.content?.[0]?.text ?? "").slice(0, 40) };
 }
+// a call counts as answered only if it is no error and carries the token it was asked to repeat
+const answered = (r, token) => r.ok && r.text.includes(token);
 
 const warm = await call("codex", { prompt: "Reply with exactly: WARM. Do not run any commands." });
 log("warm-up", JSON.stringify(warm));
@@ -44,7 +48,7 @@ let threadId;
 let max = baseline.n;
 // a failed warm-up fails the run too. limit: a process leaked by the warm-up is part of the
 // baseline, so the run can't see it; only growth after it
-let failures = warm.ok ? 0 : 1;
+let failures = answered(warm, "WARM") ? 0 : 1;
 const halves = [[], []]; // every sample's count, first half and second half of the run
 for (let m = 0; m < minutes; m++) {
   const started = Date.now();
@@ -52,14 +56,15 @@ for (let m = 0; m < minutes; m++) {
     ? await call("codex", { prompt: `Reply with exactly: S${m}. Do not run any commands.` })
     : await call("codex-reply", { threadId, prompt: "Repeat your previous reply exactly. Do not run any commands." });
   if (m % 2 === 0) threadId = r.threadId;
-  if (!r.ok) failures++;
+  if (!answered(r, `S${m - (m % 2)}`)) failures++;
   log(`call ${m}`, JSON.stringify(r));
-  while (Date.now() - started < 60_000) {
+  // at least one sample per call, however long the call took
+  do {
     const n = sample(`  m${m}`).n;
     max = Math.max(max, n);
     halves[m < minutes / 2 ? 0 : 1].push(n);
     await sleep(15_000);
-  }
+  } while (Date.now() - started < 60_000);
 }
 for (let i = 0; i < 10; i++) {
   await sleep(15_000);
@@ -68,7 +73,8 @@ for (let i = 0; i < 10; i++) {
 const final = sample("final");
 const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0;
 const medians = halves.map(median);
-const pass = final.n === baseline.n && final.zombies === 0 && failures === 0 && medians[1] <= medians[0];
+const sampled = halves.every((h) => h.length > 0);
+const pass = sampled && final.n === baseline.n && final.zombies === 0 && failures === 0 && medians[1] <= medians[0];
 log(`RESULT baseline=${baseline.n} max=${max} medians=${medians.join("/")} final=${final.n} zombies=${final.zombies} failures=${failures}`, pass ? "PASS" : "FAIL");
 await client.close();
 process.exitCode = pass ? 0 : 1;

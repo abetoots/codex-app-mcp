@@ -102,7 +102,9 @@ export class AppServerClient {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    this.child.stdout.on("data", (chunk: Buffer) => this.onStdoutData(chunk));
+    // decoded as a stream, so a multi-byte character split across chunks stays whole
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk: string) => this.onStdoutData(chunk));
     this.child.stderr.on("data", (chunk: Buffer) => {
       process.stderr.write(`[app-server] ${chunk.toString("utf8")}`);
     });
@@ -253,8 +255,8 @@ export class AppServerClient {
     this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   }
 
-  private onStdoutData(chunk: Buffer): void {
-    this.buffer += chunk.toString("utf8");
+  private onStdoutData(chunk: string): void {
+    this.buffer += chunk;
     let newlineIndex = this.buffer.indexOf("\n");
     while (newlineIndex !== -1) {
       const line = this.buffer.slice(0, newlineIndex);

@@ -97,7 +97,8 @@ later, the server interrupts that turn at once. Either way, a turn stopped by
 its timeout or by a cancel holds its thread: later replies on it wait until
 app-server reports the turn ended or answers the interrupt (or has exited). If app-server's stdout closes, or a write to its stdin
 fails, the server stops it; a call made meanwhile waits for it to exit, then
-starts a fresh one. An app-server that stays up but stops answering is not
+starts a fresh one (a call still waiting on app-server's first handshake gets
+the error instead, and the next call starts a fresh one). An app-server that stays up but stops answering is not
 detected: a turn on it ends at its `timeout-seconds`, other calls wait.
 
 **A cancelled call stops its turn.** If the MCP client cancels a call, a turn
@@ -154,7 +155,7 @@ To check which version a running server is on, look at its stderr: it logs
 
 ## Testing
 
-- `npm test` runs 269 offline tests, most of them against
+- `npm test` runs 274 offline tests, most of them against
   `tests/fake-app-server.mjs`, a scripted stand-in for `codex app-server`; the
   three live smoke tests below are skipped unless `CODEX_LIVE=1`. Fast, no
   network, no auth needed — this is what CI/every commit should run.
