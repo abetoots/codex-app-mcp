@@ -93,8 +93,10 @@ effort and instructions, including any a reply switched to.
 hasn't even acknowledged by then comes back as `interrupted` with an empty
 `turnId`. If the acknowledgement arrives later, the server interrupts that turn
 at once, and later replies on the same thread wait until it has ended (or
-app-server has exited). If app-server stops answering on stdout, or stops
-reading its stdin, the server stops it and the next call starts a fresh one.
+app-server has exited). If app-server's stdout closes, or a write to its stdin
+fails, the server stops it; a call made meanwhile waits for it to exit, then
+starts a fresh one. An app-server that stays up but stops answering is not
+detected: a turn on it ends at its `timeout-seconds`, other calls wait.
 
 **A cancelled call stops its turn.** If the MCP client cancels a call, a turn
 not yet sent is never sent (whether it was queued, held or resuming), and a

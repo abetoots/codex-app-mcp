@@ -1,8 +1,10 @@
 // live soak (the reground's "Done means"): drives the built bridge, dist/index.js, over MCP stdio
 // for 30 minutes of short calls, a new `codex` thread one minute and a `codex-reply` on it the
-// next, and samples how many processes run under the bridge. passes when, after a drain, the
-// count is back at the baseline taken once the warm-up thread had unloaded, and never grew past
-// what a couple of loaded threads need. usage: node soak.mjs <cwd> [minutes]
+// next, and samples how many processes run under the bridge. passes when every call answered,
+// the count is back at the baseline after a drain (taken once the warm-up thread had unloaded),
+// with no zombies, and the second half's median count is no higher than the first half's: growth,
+// not a brief spike while one slow turn's thread stays loaded.
+// exits 1 on FAIL. usage: node soak.mjs <cwd> [minutes]
 import { execSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -40,6 +42,7 @@ const baseline = sample("baseline");
 
 let threadId;
 let max = baseline.n;
+const halves = [[], []]; // every sample's count, first half and second half of the run
 let failures = 0;
 for (let m = 0; m < minutes; m++) {
   const started = Date.now();
@@ -50,7 +53,9 @@ for (let m = 0; m < minutes; m++) {
   if (!r.ok) failures++;
   log(`call ${m}`, JSON.stringify(r));
   while (Date.now() - started < 60_000) {
-    max = Math.max(max, sample(`  m${m}`).n);
+    const n = sample(`  m${m}`).n;
+    max = Math.max(max, n);
+    halves[m < minutes / 2 ? 0 : 1].push(n);
     await sleep(15_000);
   }
 }
@@ -59,6 +64,9 @@ for (let i = 0; i < 10; i++) {
   sample("drain");
 }
 const final = sample("final");
-log(`RESULT baseline=${baseline.n} max=${max} final=${final.n} zombies=${final.zombies} failures=${failures}`,
-  final.n === baseline.n && final.zombies === 0 && failures === 0 ? "PASS" : "FAIL");
+const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)] ?? 0;
+const medians = halves.map(median);
+const pass = final.n === baseline.n && final.zombies === 0 && failures === 0 && medians[1] <= medians[0];
+log(`RESULT baseline=${baseline.n} max=${max} medians=${medians.join("/")} final=${final.n} zombies=${final.zombies} failures=${failures}`, pass ? "PASS" : "FAIL");
 await client.close();
+process.exitCode = pass ? 0 : 1;

@@ -18,7 +18,19 @@ export const clientRequests = {
   },
   threadResume: {
     method: CLIENT_REQUESTS.threadResume,
-    params: { threadId: "t1", cwd: "/tmp/x", approvalPolicy: "never", sandbox: "read-only" },
+    // as src/turn-runner.ts's resume() sends it: no model, the delegate config, no history back
+    params: {
+      threadId: "t1",
+      cwd: "/tmp/x",
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      config: { mcp_servers: { claude: { command: "node", args: ["index.js"], env: { AI_DELEGATION_TICKET: "0".repeat(32) } } } },
+      excludeTurns: true,
+    },
+  },
+  threadUnsubscribe: {
+    method: CLIENT_REQUESTS.threadUnsubscribe,
+    params: { threadId: "t1" },
   },
   modelList: {
     method: CLIENT_REQUESTS.modelList,
