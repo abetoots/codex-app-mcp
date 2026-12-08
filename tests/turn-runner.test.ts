@@ -231,6 +231,50 @@ describe("a cancelled turn", () => {
     expect(prompts(logFile)).toEqual(["a"]);
   });
 
+  it("cancelled during the resume retry delay, runs no second check and no second resume", async () => {
+    const logFile = newLog();
+    const client = tracked("binding-log", { FAKE_LOG: logFile, FAKE_RESUME_FAILS: "1" });
+    await client.initialize();
+    const runner = new TurnRunner(client, { resumeRetryMs: 50 });
+    const { threadId } = await runner.startThread(readOnlySettings);
+    await runner.runTurn(threadId, "a");
+    await vi.waitFor(() => expect(logged(logFile).map((l) => l.method)).toContain("thread/unsubscribe"), { timeout: 2000 });
+    const cancel = new AbortController();
+    const request = client.request.bind(client);
+    vi.spyOn(client, "request").mockImplementation((method, params, onSettled) => {
+      const sent = request(method, params, onSettled);
+      // the cancel lands as the first resume fails
+      if (method === "thread/resume") void sent.catch(() => cancel.abort());
+      return sent;
+    });
+    const beforeResume = vi.fn(async () => {});
+
+    await expect(runner.runTurn(threadId, "never sent", { signal: cancel.signal, beforeResume })).rejects.toThrow("cancelled by the caller");
+
+    expect(beforeResume).toHaveBeenCalledTimes(1);
+    expect(logged(logFile).filter((l) => l.method === "thread/resume")).toHaveLength(1);
+  });
+
+  it("an effort lookup cancelled during its thread/read sends no model/list", async () => {
+    const logFile = newLog();
+    const client = tracked("binding-log", { FAKE_LOG: logFile });
+    await client.initialize();
+    const runner = new TurnRunner(client);
+    const { threadId } = await runner.startThread(readOnlySettings);
+    const cancel = new AbortController();
+    const request = client.request.bind(client);
+    vi.spyOn(client, "request").mockImplementation((method, params, onSettled) => {
+      const sent = request(method, params, onSettled);
+      if (method === "thread/read") void sent.then(() => cancel.abort());
+      return sent;
+    });
+
+    expect(await runner.supportedEfforts({ threadId }, cancel.signal)).toBeUndefined();
+
+    await new Promise((r) => setTimeout(r, 100));
+    expect(logged(logFile).map((l) => l.method)).not.toContain("model/list");
+  });
+
   it("cancelled during its checks before turn/start, is never sent", async () => {
     const logFile = newLog();
     const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });

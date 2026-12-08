@@ -21,7 +21,7 @@ export interface TurnRunnerLike {
   startThread(options: StartThreadOptions): Promise<{ threadId: string }>;
   ensureThread(threadId: string, settings: ThreadSettings): Promise<void>;
   runTurn(threadId: string, prompt: string, options?: RunTurnOptions): Promise<TurnResult>;
-  supportedEfforts(target: { model?: string; threadId?: string }): Promise<SupportedEfforts | undefined>;
+  supportedEfforts(target: { model?: string; threadId?: string }, signal?: AbortSignal): Promise<SupportedEfforts | undefined>;
   // lets go of a thread nobody can use again (its id was never handed back)
   discardThread(threadId: string): Promise<void>;
 }
@@ -33,9 +33,10 @@ async function effortError(
   turnRunner: TurnRunnerLike,
   effort: string | undefined,
   target: { model?: string; threadId?: string },
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   if (effort === undefined) return undefined;
-  const supported = await turnRunner.supportedEfforts(target);
+  const supported = await turnRunner.supportedEfforts(target, signal);
   if (!supported || supported.efforts.includes(effort)) return undefined;
   return (
     `effort "${effort}" is not supported by model ${supported.model}; supported values: ` +
@@ -400,7 +401,7 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
       // checked against the thread's actual model (thread/read), since without an explicit
       // `model` the default comes from the codex config, which this server can't see. the thread
       // already exists by then; its id is returned so the caller can reuse it.
-      const invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId });
+      const invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId }, extra.signal);
       if (invalidEffort !== undefined) {
         abandonIfCancelled();
         return buildRejectedResult(new Error(invalidEffort), threadId, notes);
@@ -549,8 +550,9 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
           // under the thread's lock, after any queue wait and resume: the effort check, then the
           // grant check again
           beforeStart: async () => {
-            invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId });
+            invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId }, extra.signal);
             if (invalidEffort !== undefined) throw new Error(invalidEffort);
+            if (extra.signal?.aborted) throw new Error(CANCELLED_TEXT);
             // the grant check comes last, so no lookup can outlast a revocation it missed
             await allowedDecision(deps, resumeRequest, bound.effectiveHash);
           },

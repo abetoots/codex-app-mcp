@@ -221,17 +221,19 @@ export class TurnRunner {
   // 0.160.0, effort "turbo"). the model is the explicit one when given, otherwise the thread's
   // current model. returns undefined when the model can't be determined or isn't listed, so a
   // brand-new model codex doesn't advertise yet is never locked out -- this is a guard, not a gate.
-  async supportedEfforts(target: { model?: string; threadId?: string }): Promise<SupportedEfforts | undefined> {
+  // a cancelled caller's lookup stops between its requests, also returning undefined.
+  async supportedEfforts(target: { model?: string; threadId?: string }, signal?: AbortSignal): Promise<SupportedEfforts | undefined> {
     try {
       // the held model is what a resume will apply, so it beats the persisted one thread/read reports
       let model = target.model ?? (target.threadId !== undefined ? this.threadSettings.get(target.threadId)?.model : undefined);
+      if (signal?.aborted) return undefined;
       if (model === undefined && target.threadId !== undefined) {
         const read = await this.client.request<{ thread?: { model?: string } }>(CLIENT_REQUESTS.threadRead, {
           threadId: target.threadId,
         });
         model = read.thread?.model;
       }
-      if (model === undefined) return undefined;
+      if (model === undefined || signal?.aborted) return undefined;
       const models = await this.listModels();
       const entry = models.find((m) => m.id === model || m.model === model);
       if (!entry?.supportedReasoningEfforts) return undefined;
@@ -399,6 +401,7 @@ export class TurnRunner {
     const held = this.threadSettings.get(threadId);
     if (held !== undefined && !this.knownThreadIds.has(threadId)) {
       await this.resume(threadId, held, async () => {
+        ensureLive();
         await options.beforeResume?.();
         ensureLive();
       });

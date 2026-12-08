@@ -155,7 +155,7 @@ To check which version a running server is on, look at its stderr: it logs
 
 ## Testing
 
-- `npm test` runs 274 offline tests, most of them against
+- `npm test` runs 278 offline tests, most of them against
   `tests/fake-app-server.mjs`, a scripted stand-in for `codex app-server`; the
   three live smoke tests below are skipped unless `CODEX_LIVE=1`. Fast, no
   network, no auth needed — this is what CI/every commit should run.

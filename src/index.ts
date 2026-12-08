@@ -101,9 +101,9 @@ export function createLazyTurnRunner(options: LazyTurnRunnerOptions): TurnRunner
       if (settings !== undefined) await runner.ensureThread(threadId, settings);
       return runner.runTurn(threadId, prompt, runOptions);
     },
-    async supportedEfforts(target: { model?: string; threadId?: string }) {
+    async supportedEfforts(target: { model?: string; threadId?: string }, signal?: AbortSignal) {
       const runner = await getRunner();
-      return runner.supportedEfforts(target);
+      return runner.supportedEfforts(target, signal);
     },
     async discardThread(threadId: string) {
       // with app-server gone, so is the thread: don't spawn a new one just to unsubscribe

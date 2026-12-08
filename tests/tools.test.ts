@@ -548,6 +548,39 @@ describe("codex-reply tool", () => {
     expect(ensureThread).not.toHaveBeenCalled();
   });
 
+  it("a call cancelled during its effort check runs no grant check after it, and sends no turn", async () => {
+    const runner = await makeRunner("resume-then-turn");
+    const d = await deps(...REPLY_THREADS);
+    const cancel = new AbortController();
+    const check = vi.spyOn(d.grants, "check");
+    let checksAtCancel = -1;
+    vi.spyOn(runner, "supportedEfforts").mockImplementation(async () => {
+      cancel.abort();
+      checksAtCancel = check.mock.calls.length;
+      return { model: "m1", efforts: ["low"] };
+    });
+    const runTurn = vi.spyOn(runner, "runTurn");
+    const tool = createCodexReplyTool(runner, d);
+
+    const result = await tool.handler({ ...defaultReplyInput, threadId: "old-thread", effort: "low" }, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(result.isError).toBe(true);
+    expect(checksAtCancel).toBeGreaterThan(0);
+    expect(check).toHaveBeenCalledTimes(checksAtCancel);
+    expect((await runTurn.mock.results[0].value.catch((e: Error) => e.message))).toBe("cancelled by the caller");
+  });
+
+  it("passes the call's abort signal to the effort lookup", async () => {
+    const runner = await makeRunner("happy");
+    const supportedEfforts = vi.spyOn(runner, "supportedEfforts").mockResolvedValue(undefined);
+    const tool = createCodexTool(runner, await deps());
+    const cancel = new AbortController();
+
+    await tool.handler({ ...defaultCodexInput, effort: "low" }, asExtra({ ...fakeExtra(), signal: cancel.signal }));
+
+    expect(supportedEfforts.mock.calls[0][1]).toBe(cancel.signal);
+  });
+
   it("a call already cancelled checks no grant and touches no thread", async () => {
     const runner = await makeRunner("resume-then-turn");
     const d = await deps(...REPLY_THREADS);
