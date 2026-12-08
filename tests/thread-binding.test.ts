@@ -764,7 +764,9 @@ describe("codex-reply thread binding", () => {
     await waitFor(() => calls(env, "thread/unsubscribe").length === 2, "the refused reply's release");
   });
 
-  it("a model changed by a reply survives a restart", async () => {
+  // the binding keeps the model for effort checks; the resume itself names none, since app-server
+  // restores the thread's own (switched) model and effort (probe/resume-metadata.log)
+  it("a model changed by a reply is saved to the binding, and a resume after a restart names no model", async () => {
     const env = makeEnv();
     await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd, model: "mA" }, extra);
     const second = await boot(env);
@@ -777,7 +779,7 @@ describe("codex-reply thread binding", () => {
 
     expect(result.isError).toBeFalsy();
     const resumes = calls(env, "thread/resume");
-    expect(resumes[resumes.length - 1].params.model).toBe("mB");
+    expect(resumes[resumes.length - 1].params.model).toBeUndefined();
   });
 
   it("a rejected model change is not persisted", async () => {
@@ -791,10 +793,10 @@ describe("codex-reply thread binding", () => {
     const { reply } = await boot(env);
     await reply.handler({ ...replyInput, threadId: "t1" }, extra);
     const resumes = calls(env, "thread/resume");
-    expect(resumes[resumes.length - 1].params.model).toBe("mA");
+    expect(resumes[resumes.length - 1].params.model).toBeUndefined();
   });
 
-  it("reply after the server is SIGKILLed mid-turn resumes from disk with the stored cwd, approval, sandbox and model", async () => {
+  it("reply after the server is SIGKILLed mid-turn resumes from disk with the stored cwd, approval and sandbox, and no model", async () => {
     const env = makeEnv();
     const connect = async (): Promise<{ client: Client; transport: StdioClientTransport }> => {
       const client = new Client({ name: "binding-test", version: "0.0.0" });
@@ -836,7 +838,7 @@ describe("codex-reply thread binding", () => {
       cwd: env.cwd,
       approvalPolicy: "on-request",
       sandbox: "workspace-write",
-      model: "mA",
     });
+    expect(calls(env, "thread/resume")[0].params.model).toBeUndefined();
   });
 });

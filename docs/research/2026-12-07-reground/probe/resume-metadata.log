@@ -1,0 +1,13 @@
+[app-server] [2m2026-12-08T01:39:08.621741Z[0m [31mERROR[0m [2mcodex_app_server[0m[2m:[0m Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.
+  user (/home/anon/.codex/config.toml): `mcp_servers.playwright.enable` is ignored.
+models gpt-6.2-sol,gpt-6.2-astra,gpt-6.1-terra,gpt-6.1-sol,gpt-6-astra,gpt-6-sol,gpt-6-luna,gpt-5.6-luna
+thread 01a2534d-f903-74e1-88b5-690da852dda0 model1 gpt-6.2-sol model2 gpt-6.2-astra
+turn1 {"status":"completed","text":"one\nZEBRA"}
+turn2 {"status":"completed","text":"two\nZEBRA"}
+[app-server] [2m2026-12-08T01:39:16.590918Z[0m [31mERROR[0m [2mcodex_app_server[0m[2m:[0m Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.
+  user (/home/anon/.codex/config.toml): `mcp_servers.playwright.enable` is ignored.
+after resume, thread/read model gpt-6.2-astra
+turn3 {"status":"completed","text":"three\nZEBRA"}
+turn_context 1: model=gpt-6.2-sol effort=high
+turn_context 2: model=gpt-6.2-astra effort=low
+turn_context 3: model=gpt-6.2-astra effort=low

@@ -459,7 +459,7 @@ describe("thread/resume settings and beforeStart", () => {
   }
   const newLog = (): string => join(mkdtempSync(join(tmpdir(), "turn-runner-test-")), "app-server.log");
 
-  it("ensureThread sends cwd, approvalPolicy, sandbox and model on thread/resume", async () => {
+  it("ensureThread sends cwd, approvalPolicy and sandbox on thread/resume, but no model", async () => {
     const logFile = newLog();
     const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
 
@@ -471,7 +471,6 @@ describe("thread/resume settings and beforeStart", () => {
       cwd: "/tmp/x",
       approvalPolicy: "on-request",
       sandbox: "workspace-write",
-      model: "mA",
       // the bridge discards the resume's reply, so it asks app-server not to send the history
       excludeTurns: true,
     });
@@ -553,6 +552,8 @@ describe("thread release", () => {
     model: "mA",
     config: { mcp_servers: { claude: { command: "c" } } },
   };
+  // what a resume sends: every held setting but the model
+  const { model: _model, ...resumeSettings } = settings;
 
   it("unsubscribes a thread once its turn settles, and the next turn resumes it with the settings it started with", async () => {
     const { runner, logFile } = await releaseRunner();
@@ -572,23 +573,22 @@ describe("thread release", () => {
       "thread/unsubscribe",
     ]);
     expect(unsubscribes(logFile, threadId)[0].params).toEqual({ threadId });
-    expect(logged(logFile).find((l) => l.method === "thread/resume")?.params).toEqual({ threadId, ...settings, excludeTurns: true });
+    expect(logged(logFile).find((l) => l.method === "thread/resume")?.params).toEqual({ threadId, ...resumeSettings, excludeTurns: true });
   });
 
-  it("a resume carries the instructions the thread started with, and the turn after it gets back the thread's last effort", async () => {
+  // app-server restores a thread's own model, effort and instructions on a resume that names no
+  // model (confirmed live, docs/research/2026-12-07-reground/probe/resume-metadata.log), so the
+  // bridge sends none of them, and no turn re-sends an effort
+  it("a resume names no model, effort or instructions, and the turn after it re-sends no effort", async () => {
     const { runner, logFile } = await releaseRunner();
     const { threadId } = await runner.startThread({ ...settings, baseInstructions: "base", developerInstructions: "dev" });
 
-    await runner.runTurn(threadId, "a", { effort: "high" });
+    await runner.runTurn(threadId, "a", { effort: "high", model: "mB" });
     await untilUnsubscribed(logFile, threadId);
     await runner.runTurn(threadId, "b");
 
-    expect(logged(logFile).find((l) => l.method === "thread/resume")?.params).toMatchObject({
-      baseInstructions: "base",
-      developerInstructions: "dev",
-    });
-    // thread/resume has no effort field, and an explicit model on it resets the effort upstream
-    expect(logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.effort)).toEqual(["high", "high"]);
+    expect(logged(logFile).find((l) => l.method === "thread/resume")?.params).toEqual({ threadId, ...resumeSettings, excludeTurns: true });
+    expect(logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.effort)).toEqual(["high", undefined]);
   });
 
   it("does not repeat the effort on a turn that didn't need a resume", async () => {
@@ -633,34 +633,6 @@ describe("thread release", () => {
     await settle();
 
     expect(methods(logFile).slice(2)).toEqual(["thread/unsubscribe", "thread/resume", "turn/start", "thread/unsubscribe"]);
-  });
-
-  it("the effort a resume owes is still sent by the next turn when the turn that resumed was refused", async () => {
-    const { runner, logFile } = await releaseRunner();
-    const { threadId } = await runner.startThread(settings);
-    await runner.runTurn(threadId, "a", { effort: "high" });
-    await untilUnsubscribed(logFile, threadId);
-    const refuse = async (): Promise<void> => {
-      throw new Error("revoked");
-    };
-
-    const refused = runner.runTurn(threadId, "never sent", { beforeStart: refuse });
-    const next = runner.runTurn(threadId, "b");
-    await expect(refused).rejects.toThrow("revoked");
-    await next;
-
-    expect(logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.effort)).toEqual(["high", "high"]);
-  });
-
-  it("only the first turn started after a resume re-sends the effort", async () => {
-    const { runner, logFile } = await releaseRunner();
-    const { threadId } = await runner.startThread(settings);
-    await runner.runTurn(threadId, "a", { effort: "high" });
-    await untilUnsubscribed(logFile, threadId);
-
-    await Promise.all([runner.runTurn(threadId, "slow b"), runner.runTurn(threadId, "c")]);
-
-    expect(logged(logFile).filter((l) => l.method === "turn/start").map((l) => l.params.effort)).toEqual(["high", "high", undefined]);
   });
 
   it("beforeResume runs before each resume attempt, retry included", async () => {
@@ -717,7 +689,7 @@ describe("thread release", () => {
     expect(await runner.supportedEfforts({ threadId: "old" })).toEqual({ model: "m1", efforts: ["low", "high"] });
   });
 
-  it("after a release, the settings this runner holds win over a caller's copy passed to ensureThread", async () => {
+  it("after a release, a resume names no model, even when ensureThread got a stale one", async () => {
     const { runner, logFile } = await releaseRunner();
     const { threadId } = await runner.startThread(settings);
     await runner.runTurn(threadId, "a", { model: "mB" });
@@ -728,7 +700,7 @@ describe("thread release", () => {
     await runner.runTurn(threadId, "b");
 
     const resumes = logged(logFile).filter((l) => l.method === "thread/resume");
-    expect(resumes.map((l) => l.params.model)).toEqual(["mB"]);
+    expect(resumes.map((l) => l.params.model)).toEqual([undefined]);
   });
 
   it("a turn on a released thread that this runner first resumed resumes it again with the settings ensureThread got", async () => {
@@ -741,8 +713,8 @@ describe("thread release", () => {
 
     const resumes = logged(logFile).filter((l) => l.method === "thread/resume");
     expect(resumes.map((l) => l.params)).toEqual([
-      { threadId: "old", ...settings, excludeTurns: true },
-      { threadId: "old", ...settings, excludeTurns: true },
+      { threadId: "old", ...resumeSettings, excludeTurns: true },
+      { threadId: "old", ...resumeSettings, excludeTurns: true },
     ]);
   });
 
@@ -825,17 +797,6 @@ describe("thread release", () => {
 
     expect((await runner.runTurn(threadId, "b")).text).toBe("b");
     expect(methods(logFile)).toContain("thread/resume");
-  });
-
-  it("resumes with the model a turn last switched to, not the one the thread started with", async () => {
-    const { runner, logFile } = await releaseRunner();
-    const { threadId } = await runner.startThread(settings);
-
-    await runner.runTurn(threadId, "a", { model: "mB" });
-    await untilUnsubscribed(logFile, threadId);
-    await runner.runTurn(threadId, "b");
-
-    expect(logged(logFile).find((l) => l.method === "thread/resume")?.params.model).toBe("mB");
   });
 
   it("retries thread/resume once for a thread it released", async () => {

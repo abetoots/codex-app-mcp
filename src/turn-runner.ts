@@ -11,7 +11,10 @@ export interface ThreadSettings {
   // takes the app-server-shaped value as-is.
   approvalPolicy: "untrusted" | "on-request" | "never";
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
-  // sent on thread/start and on thread/resume, so a resumed thread keeps the model it had
+  // sent on thread/start only. a resume names no model: app-server then restores the thread's own
+  // saved model, reasoning effort and instructions, whereas a named model makes it drop the saved
+  // effort, and a binding's model can be older than the thread's (another process switched it).
+  // confirmed live on codex-cli 0.174.0 (docs/research/2026-12-07-reground/probe/resume-metadata.log)
   model?: string;
   config?: Record<string, unknown>;
 }
@@ -22,14 +25,8 @@ export interface StartThreadOptions extends ThreadSettings {
 }
 
 // what this runner holds per thread to resume it: the settings it was started or resumed with,
-// updated by each turn's model and effort overrides
-interface HeldSettings extends ThreadSettings {
-  baseInstructions?: string;
-  developerInstructions?: string;
-  effort?: string;
-  // set by a resume, cleared once a turn/start is acknowledged: the effort still to be re-sent
-  restoreEffort?: boolean;
-}
+// its model updated by each turn's model override (for effort checks; never sent on a resume)
+type HeldSettings = ThreadSettings;
 
 export interface RunTurnOptions {
   timeoutMs?: number;
@@ -210,7 +207,7 @@ export class TurnRunner {
     });
     const threadId = result.thread.id;
     this.knownThreadIds.add(threadId);
-    this.threadSettings.set(threadId, { ...options });
+    this.threadSettings.set(threadId, { cwd: options.cwd, approvalPolicy: options.approvalPolicy, sandbox: options.sandbox, model: options.model, config: options.config });
     return { threadId };
   }
 
@@ -279,10 +276,7 @@ export class TurnRunner {
         cwd: settings.cwd,
         approvalPolicy: settings.approvalPolicy,
         sandbox: settings.sandbox,
-        model: settings.model,
         config: settings.config,
-        baseInstructions: settings.baseInstructions,
-        developerInstructions: settings.developerInstructions,
         // the reply is discarded, so don't have app-server send the whole history back
         excludeTurns: true,
       });
@@ -310,7 +304,6 @@ export class TurnRunner {
     this.knownThreadIds.add(threadId);
     this.resumable.add(threadId);
     this.released.delete(threadId);
-    settings.restoreEffort = true;
   }
 
   // runs one turn on threadId. concurrent calls for the SAME threadId are serialized: the next
@@ -377,9 +370,7 @@ export class TurnRunner {
     const held = this.threadSettings.get(threadId);
     if (held !== undefined && !this.knownThreadIds.has(threadId)) await this.resume(threadId, held, options.beforeResume);
     await options.beforeStart?.();
-    // thread/resume has no effort field, and an explicit model on it resets the effort upstream,
-    // so the first turn started after a resume sends the thread's last effort back
-    const effort = options.effort ?? (held?.restoreEffort ? held.effort : undefined);
+    const effort = options.effort;
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const declinedRequests: string[] = [];
     this.activeDeclines.set(threadId, declinedRequests);
@@ -505,8 +496,6 @@ export class TurnRunner {
             turnId = result.turn.id;
             this.resumable.add(threadId);
             if (held !== undefined && options.model !== undefined) held.model = options.model;
-            if (held !== undefined && effort !== undefined) held.effort = effort;
-            if (held !== undefined) held.restoreEffort = false;
             // acknowledged after the deadline: the caller already has its result, so stop the
             // turn, and hold the thread until it has ended
             if (settled && !endedBeforeAck.has(turnId)) lateTurnEnded = this.stopLateTurn(threadId, turnId);

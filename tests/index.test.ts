@@ -155,7 +155,7 @@ describe("createLazyTurnRunner", () => {
     expect(firstAliveAtRespawn).toBe(false);
   });
 
-  it("passes the stored settings, model included, through to thread/resume, and beforeStart to the turn", async () => {
+  it("passes the stored settings, but no model, through to thread/resume, and beforeStart to the turn", async () => {
     const logFile = join(mkdtempSync(join(tmpdir(), "index-test-")), "app-server.log");
     const lazy = createLazyTurnRunner({ createClient: () => makeClient("binding-log", { FAKE_LOG: logFile }) });
     let before = 0;
@@ -164,7 +164,8 @@ describe("createLazyTurnRunner", () => {
     await lazy.runTurn("old", "hi", { beforeStart: async () => void (before += 1) });
 
     const resume = readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((l) => l.method === "thread/resume");
-    expect(resume.params).toMatchObject({ threadId: "old", cwd: "/tmp/x", sandbox: "workspace-write", model: "mA" });
+    expect(resume.params).toMatchObject({ threadId: "old", cwd: "/tmp/x", sandbox: "workspace-write" });
+    expect(resume.params.model).toBeUndefined();
     expect(before).toBe(1);
   });
 });

@@ -85,7 +85,9 @@ and fail every later turn on that thread.
 **Threads are released between turns.** Once a thread's last queued turn
 settles, the server unsubscribes from it, and app-server stops the thread and
 its MCP servers after about 60 s idle. The next `codex-reply` resumes it from
-its saved history, so a reply after a pause starts those MCP servers again.
+its saved history, so a reply after a pause starts those MCP servers again. The
+resume names no model, so app-server keeps the thread's own model, reasoning
+effort and instructions, including any a reply switched to.
 
 **`timeout-seconds` counts from when the turn is sent.** A turn app-server
 hasn't even acknowledged by then comes back as `interrupted` with an empty
@@ -110,7 +112,8 @@ never from the caller: a thread with no readable binding is refused, the grant
 is checked again (`phase: resume`) before the thread is resumed and again once
 the turn reaches the front of the thread's queue, and a changed standing scope
 means starting a new thread. A model switched by a reply is written back to the
-binding, so a restart resumes on it. A checker that cannot run denies.
+binding, where it is used to check a later reply's effort. A checker that cannot
+run denies.
 
 ### Result shape (both tools)
 
