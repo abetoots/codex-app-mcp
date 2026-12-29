@@ -28,14 +28,14 @@ npm run build
 ## Register with Claude Code
 
 ```
-claude mcp add --scope user codex -- node /home/anon/tmp-create-codex-mcp/dist/index.js
+claude mcp add --scope user codex -- node /path/to/codex-app-mcp/dist/index.js
 ```
 
 By default the server spawns `codex` from `PATH`. Set `CODEX_BIN` to point at
 a specific binary if the one you want isn't first on `PATH`, e.g.:
 
 ```
-CODEX_BIN=/path/to/codex claude mcp add --scope user codex -- node /home/anon/tmp-create-codex-mcp/dist/index.js
+CODEX_BIN=/path/to/codex claude mcp add --scope user codex -- node /path/to/codex-app-mcp/dist/index.js
 ```
 
 ## Tools exposed
@@ -43,6 +43,10 @@ CODEX_BIN=/path/to/codex claude mcp add --scope user codex -- node /home/anon/tm
 Both tools mirror the removed `codex mcp-server`'s 0.151.0 interface, so
 existing skills/tooling that call `mcp__codex__codex` /
 `mcp__codex__codex-reply` need no changes.
+
+The server sets `AI_LEG_DEPTH=1` on the Codex child it starts. Both tools
+refuse calls if the server sees a non-empty `AI_LEG_DEPTH` in its own
+environment or in an ancestor's environment on Linux.
 
 ### `codex` — starts a new thread (a persisted codex conversation)
 
@@ -52,10 +56,9 @@ existing skills/tooling that call `mcp__codex__codex` /
 | `model` | string | Codex config | model for the new thread |
 | `effort` | string | Codex config | reasoning effort; see note below |
 | `cwd` | string | server cwd | the thread is bound to this directory's real path |
-| `grant` | string | — | optional session grant id, checked with the hub's grant checker |
 | `approval-policy` | `untrusted \| on-failure \| on-request \| never` | `never` | `on-failure` maps to `on-request` — app-server dropped that value |
 | `sandbox` | `read-only \| workspace-write \| danger-full-access` | `read-only` | |
-| `config` | — | — | refused when present: a thread gets MCP servers only from the project's files |
+| `config` | — | — | refused when present |
 | `base-instructions` | string | — | optional |
 | `developer-instructions` | string | — | optional |
 | `compact-prompt` | string | — | folded into `developer-instructions` |
@@ -117,17 +120,14 @@ after timeout" means the server's own `timeout-seconds` ran out.
 
 ### Thread bindings
 
-`codex` asks the grant checker (`AI_GRANT_CHECK`, default
-`$HOME/ai-cli-sync/bin/grant-check`) before it starts a thread, then records the
-thread's cwd, project, grant, standing-scope hash, approval policy, sandbox and
-model in `CODEX_MCP_STATE_DIR` (default `~/.local/state/codex-app-mcp/bindings`;
-directory 0700, files 0600). `codex-reply` takes all of these from the binding,
-never from the caller: a thread with no readable binding is refused, the grant
-is checked again (`phase: resume`) before the thread is resumed and again once
-the turn reaches the front of the thread's queue, and a changed standing scope
-means starting a new thread. A model switched by a reply is written back to the
-binding, where it is used to check a later reply's effort. A checker that cannot
-run denies.
+`codex` records each thread's working directory, approval policy, sandbox and
+optional model in [a binding](src/thread-binding.ts). The binding directory
+defaults to `~/.local/state/codex-app-mcp/bindings` and can be set with
+`CODEX_MCP_STATE_DIR`. The directory has mode 0700 and files have mode 0600.
+`codex-reply` uses the stored directory, approval policy and sandbox when it
+resumes a thread. Existing schema-1 bindings still work. A readable binding is
+required for every reply. A reply that switches the model updates the binding
+so later effort checks can use it.
 
 ### Result shape (both tools)
 
@@ -155,18 +155,15 @@ To check which version a running server is on, look at its stderr: it logs
 
 ## Testing
 
-- `npm test` runs 278 offline tests, most of them against
+- `npm test` runs the offline suite, most of it against
   `tests/fake-app-server.mjs`, a scripted stand-in for `codex app-server`; the
-  three live smoke tests below are skipped unless `CODEX_LIVE=1`. Fast, no
+  two live smoke tests below are skipped unless `CODEX_LIVE=1`. Fast, no
   network, no auth needed — this is what CI/every commit should run.
 - `bin/smoke.sh` (or `CODEX_LIVE=1 npm run smoke`) runs a real end-to-end
   check against your actual `codex` CLI: starts a thread, gets a reply,
   continues it same-process, then continues it again from a fresh
   `AppServerClient` (simulating a process restart), plus one call through the
-  `tools.ts` handler layer, and a `codex-reply` after a restart that must
-  still reach the thread's ticketed `claude` delegate tool (it needs the real
-  ticket helper; the call is refused at the delegate's path check, so no
-  Claude run or ticket budget is spent). **Run this after every `codex update`** —
+  [tool handler](src/tools.ts). **Run this after every `codex update`** —
   `codex app-server` is an experimental/unstable protocol surface, and this
   is the drift alarm that catches it before a skill call does.
 
@@ -174,8 +171,7 @@ To check which version a running server is on, look at its stderr: it logs
 
 If `codex app-server`'s protocol changes enough to make this wrapper costly
 to maintain, `0Pinky0/codex-mcp-sidecar`'s `CODEX_MCP_SIDECAR_COMPAT=1`
-adapter was evaluated as a fallback (see
-`~/.claude/docs/decisions/2026-09-14-codex-leg-transport.md`).
+adapter was evaluated as a [fallback](docs/research/2026-09-14-codex-mcp-replacement.md#option-c-community-wrappers).
 
 ## Architecture
 

@@ -51,6 +51,7 @@ function tracked(scenario: string): AppServerClient {
 
 afterEach(() => {
   for (const client of clients.splice(0)) client.close();
+  vi.unstubAllEnvs();
 });
 
 describe("AppServerClient", () => {
@@ -58,6 +59,24 @@ describe("AppServerClient", () => {
     const client = tracked("happy");
     const result = await client.initialize();
     expect(result).toMatchObject({ platformOs: "linux" });
+  });
+
+  it.each([false, true])("marks the child as a leg with an explicit environment: %s", async (explicitEnv) => {
+    const log = join(mkdtempSync(join(tmpdir(), "app-server-env-")), "app-server.log");
+    const fakeEnv = { FAKE_SCENARIO: "binding-log", FAKE_LOG: log };
+    vi.stubEnv("AI_LEG_DEPTH", "");
+    vi.stubEnv("FAKE_SCENARIO", fakeEnv.FAKE_SCENARIO);
+    vi.stubEnv("FAKE_LOG", fakeEnv.FAKE_LOG);
+    const client = new AppServerClient({
+      command: process.execPath,
+      args: [fakeServerPath],
+      env: explicitEnv ? { ...fakeEnv, AI_LEG_DEPTH: "0" } : undefined,
+    });
+    clients.push(client);
+    await client.initialize();
+
+    expect(JSON.parse(readFileSync(log, "utf8").split("\n")[0])).toMatchObject({ method: "test/env", AI_LEG_DEPTH: "1" });
+    expect(process.env.AI_LEG_DEPTH).toBe("");
   });
 
   it("request() resolves with the response result for a matching id", async () => {

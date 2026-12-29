@@ -2,17 +2,14 @@
 // mcp-server`'s 0.151.0 field set over a TurnRunner so the multi-model/gauntlet skills need zero
 // changes. knows nothing about stdio/child-process wiring -- src/index.ts owns that.
 import { realpathSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { z } from "zod";
 import type { CallToolResult, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 
-import type { GrantClient, GrantDecision, GrantRequest } from "./grant-client.js";
 import type { BindingStore, ThreadBinding } from "./thread-binding.js";
 import type { RunTurnOptions, StartThreadOptions, SupportedEfforts, ThreadSettings, TurnResult } from "./turn-runner.js";
-import { delegateConfig, issueTicket } from "./ticket-client.js";
 
 // the subset of TurnRunner's public surface these tools call -- a structural interface (rather
 // than importing the TurnRunner class type itself) so src/index.ts's lazy-spawn/respawn wrapper
@@ -44,24 +41,21 @@ async function effortError(
   );
 }
 
-// what the tools need to bind a thread to its project and grant: where bindings live, and the
-// grant checker (only `check` is used, so a test can hand in a stub).
 export interface BindingDeps {
   bindings: BindingStore;
-  grants: Pick<GrantClient, "check">;
 }
 
+const LEG_REFUSAL_TEXT =
+  "refused: this leg was started by another leg (AI_LEG_DEPTH is set); only a lead may call a leg";
+
 const CONFIG_UNSUPPORTED_TEXT =
-  "the `config` field is not supported: a thread gets its MCP servers only from the project's " +
-  "files, never from the caller. Drop `config` from the request. Nothing was sent to Codex.";
+  "the `config` field is not supported. Codex loads MCP servers only from its own configuration. " +
+  "Drop `config` from the request. Nothing was sent to Codex.";
 
 const CANCELLED_TEXT = "cancelled by the caller";
 const NO_BINDING_TEXT =
   "this thread has no readable binding (it was started before bindings existed, by another " +
   "state directory, or its record is damaged), so it cannot be resumed. Start a new `codex` thread.";
-
-const SCOPE_CHANGED_TEXT =
-  "the project's standing scope changed since this thread started; start a new `codex` thread.";
 
 // the real path when the directory exists, else just the resolved one (thread/start then fails
 // on it as before)
@@ -71,20 +65,6 @@ function realPath(path: string): string {
   } catch {
     return resolve(path);
   }
-}
-
-// the checker's decision, or an error: a denied decision, an unreachable checker, and (when the
-// thread is already bound) a changed standing scope all stop the call.
-async function allowedDecision(deps: BindingDeps, req: GrantRequest, boundHash?: string): Promise<GrantDecision> {
-  let decision: GrantDecision;
-  try {
-    decision = await deps.grants.check(req);
-  } catch (err) {
-    throw new Error(`grant check failed: ${errorMessage(err)}. No turn was sent to Codex.`);
-  }
-  if (!decision.allowed) throw new Error(`refused by the grant check (${decision.reason}). No turn was sent to Codex.`);
-  if (boundHash !== undefined && decision.effectiveHash !== boundHash) throw new Error(SCOPE_CHANGED_TEXT);
-  return decision;
 }
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
@@ -270,7 +250,6 @@ const codexInputShape = {
   effort: z.string().min(1).optional().describe(EFFORT_DESCRIPTION),
   profile: z.string().optional(),
   cwd: z.string().optional(),
-  grant: z.string().optional().describe("Id of a session grant that binds this thread to a project, from `bin/grant issue`."),
   "approval-policy": z.enum(["untrusted", "on-failure", "on-request", "never"]).default("never"),
   sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).default("read-only"),
   config: z.record(z.string(), z.unknown()).optional(),
@@ -280,13 +259,16 @@ const codexInputShape = {
   "timeout-seconds": z.number().int().positive().default(900),
 };
 
-export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): {
+export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps, startedByLeg = false): {
   name: string;
   description: string;
   inputSchema: typeof codexInputShape;
   handler: ToolCallback<typeof codexInputShape>;
 } {
   const handler: ToolCallback<typeof codexInputShape> = async (input, extra) => {
+    if (startedByLeg) {
+      return { isError: true, content: [{ type: "text", text: LEG_REFUSAL_TEXT }] };
+    }
     if (input.profile !== undefined) {
       return { isError: true, content: [{ type: "text", text: PROFILE_UNSUPPORTED_TEXT }] };
     }
@@ -296,40 +278,9 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
     }
     if (extra.signal?.aborted) return buildRejectedResult(new Error(CANCELLED_TEXT), undefined, []);
 
-    const dispatchId = randomUUID();
     // a thread without a cwd would run wherever app-server happens to be; bind it to ours
     const cwd = realPath(input.cwd ?? process.cwd());
-    const startRequest: GrantRequest = {
-      phase: "start",
-      harness: "codex",
-      cwd,
-      addDirs: [],
-      grantId: input.grant ?? null,
-      revision: null,
-      boundProject: null,
-    };
-    let decision: GrantDecision;
-    try {
-      decision = await allowedDecision(deps, startRequest);
-    } catch (err) {
-      return buildRejectedResult(err, undefined, []);
-    }
-    // no ticket for a thread a cancelled call won't start
-    if (extra.signal?.aborted) return buildRejectedResult(new Error(CANCELLED_TEXT), undefined, []);
-
     const notes: string[] = [];
-    let ticketId: string | undefined;
-    try {
-      const deadline = Date.now() + 8 * 60 * 60 * 1000;
-      const expiry = decision.expiresAt === null ? deadline : Math.min(deadline, Date.parse(decision.expiresAt));
-      ticketId = await issueTicket({
-        parent_harness: "codex", dispatch_id: dispatchId, cwd, add_dirs: [], project: decision.project,
-        grant_id: startRequest.grantId, revision: decision.grantRevision, effective_hash: decision.effectiveHash,
-        expires_at: new Date(expiry).toISOString().replace(/\.\d{3}Z$/, "Z"),
-      });
-    } catch {
-      notes.push("Delegation is unavailable for this thread.");
-    }
     if (input["approval-policy"] === "on-failure") notes.push(ON_FAILURE_NOTE);
     const approvalPolicy = APPROVAL_POLICY_MAP[input["approval-policy"]];
 
@@ -348,7 +299,6 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
     const abandonIfCancelled = (): void => {
       if (startedId !== undefined && extra.signal?.aborted) void turnRunner.discardThread(startedId).catch(() => undefined);
     };
-    if (extra.signal?.aborted) return buildRejectedResult(new Error(CANCELLED_TEXT), undefined, notes);
     let threadId: string | undefined;
     try {
       const started = await turnRunner.startThread({
@@ -358,7 +308,6 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
         sandbox: input.sandbox,
         baseInstructions: input["base-instructions"],
         developerInstructions,
-        ...(ticketId !== undefined ? { config: delegateConfig(ticketId) } : {}),
       });
       startedId = started.threadId;
       // cancelled during thread/start: no binding for a thread nobody will see
@@ -373,14 +322,8 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
         schema: 1,
         threadId: startedId,
         cwd,
-        project: decision.project,
-        grantId: input.grant ?? null,
-        grantRevision: decision.grantRevision,
-        expiresAt: decision.expiresAt,
-        effectiveHash: decision.effectiveHash,
         approvalPolicy,
         sandbox: input.sandbox,
-        ...(ticketId !== undefined ? { ticketId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         createdAt: new Date().toISOString(),
       };
@@ -416,23 +359,6 @@ export function createCodexTool(turnRunner: TurnRunnerLike, deps: BindingDeps): 
         {
           timeoutMs: input["timeout-seconds"] * 1000,
           effort: input.effort,
-          // once the turn has its place in the queue, a resume check on the binding just saved:
-          // its project, grant and revision, and the same fingerprint
-          beforeStart: async () => {
-            await allowedDecision(
-              deps,
-              {
-                phase: "resume",
-                harness: "codex",
-                cwd,
-                addDirs: [],
-                grantId: binding.grantId,
-                revision: binding.grantRevision,
-                boundProject: binding.project,
-              },
-              binding.effectiveHash,
-            );
-          },
         },
         extra,
       );
@@ -488,7 +414,7 @@ const codexReplyInputSchema = z
     message: "threadId (or the deprecated conversationId) is required",
   });
 
-export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDeps): {
+export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDeps, startedByLeg = false): {
   name: string;
   description: string;
   inputSchema: typeof codexReplyInputSchema;
@@ -497,6 +423,9 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
   // each thread's latest pending model save, so saves land in the order their turns ran
   const modelSaves = new Map<string, Promise<void>>();
   const handler: ToolCallback<typeof codexReplyInputSchema> = async (input, extra) => {
+    if (startedByLeg) {
+      return { isError: true, content: [{ type: "text", text: LEG_REFUSAL_TEXT }] };
+    }
     // the zod .refine() above guarantees one of these is set before the handler ever runs
     const threadId = (input.threadId ?? input.conversationId) as string;
     // set by beforeStart: the effort is checked after any resume, against the model the turn
@@ -505,37 +434,22 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
     if (extra.signal?.aborted) return buildRejectedResult(new Error(CANCELLED_TEXT), threadId, []);
 
     try {
-      // the thread's project, grant and settings come from its binding, never from the caller
-      let binding: ThreadBinding | undefined;
+      let bound: ThreadBinding | undefined;
       try {
-        binding = await deps.bindings.load(threadId);
+        bound = await deps.bindings.load(threadId);
       } catch {
-        binding = undefined;
+        bound = undefined;
       }
-      if (!binding) throw new Error(NO_BINDING_TEXT);
+      if (!bound) throw new Error(NO_BINDING_TEXT);
       if (extra.signal?.aborted) throw new Error(CANCELLED_TEXT);
-      const bound = binding;
       if (input.cwd !== undefined && realPath(input.cwd) !== bound.cwd) {
         throw new Error("cwd differs from the directory this thread was started in. Nothing was sent to Codex.");
       }
-      const resumeRequest: GrantRequest = {
-        phase: "resume",
-        harness: "codex",
-        cwd: bound.cwd,
-        addDirs: [],
-        grantId: bound.grantId,
-        revision: bound.grantRevision,
-        boundProject: bound.project,
-      };
-      await allowedDecision(deps, resumeRequest, bound.effectiveHash);
-      if (extra.signal?.aborted) throw new Error(CANCELLED_TEXT);
-
       await turnRunner.ensureThread(threadId, {
         cwd: bound.cwd,
         approvalPolicy: bound.approvalPolicy,
         sandbox: bound.sandbox,
         model: bound.model,
-        ...(bound.ticketId !== undefined ? { config: delegateConfig(bound.ticketId) } : {}),
       });
       const turnResult = await runTurnWithProgress(
         turnRunner,
@@ -545,16 +459,10 @@ export function createCodexReplyTool(turnRunner: TurnRunnerLike, deps: BindingDe
           timeoutMs: input["timeout-seconds"] * 1000,
           model: input.model,
           effort: input.effort,
-          // the check again right before any resume, which loads the thread's MCP servers
-          beforeResume: async () => void (await allowedDecision(deps, resumeRequest, bound.effectiveHash)),
-          // under the thread's lock, after any queue wait and resume: the effort check, then the
-          // grant check again
           beforeStart: async () => {
             invalidEffort = await effortError(turnRunner, input.effort, { model: input.model, threadId }, extra.signal);
             if (invalidEffort !== undefined) throw new Error(invalidEffort);
             if (extra.signal?.aborted) throw new Error(CANCELLED_TEXT);
-            // the grant check comes last, so no lookup can outlast a revocation it missed
-            await allowedDecision(deps, resumeRequest, bound.effectiveHash);
           },
         },
         extra,

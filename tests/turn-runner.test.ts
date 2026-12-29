@@ -177,30 +177,16 @@ describe("a cancelled turn", () => {
     expect(prompts(logFile)).toEqual(["slow a"]);
   });
 
-  it("cancelled while queued on a released thread, doesn't resume it", async () => {
+  it("cancelled after queueing on a released thread, doesn't resume it", async () => {
     const logFile = newLog();
     const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
     const { threadId } = await runner.startThread(readOnlySettings);
     await runner.runTurn(threadId, "a");
     await vi.waitFor(() => expect(logged(logFile).map((l) => l.method)).toContain("thread/unsubscribe"), { timeout: 2000 });
     const cancel = new AbortController();
+
+    const call = runner.runTurn(threadId, "never sent", { signal: cancel.signal });
     cancel.abort();
-
-    await expect(runner.runTurn(threadId, "never sent", { signal: cancel.signal })).rejects.toThrow("cancelled by the caller");
-
-    await new Promise((r) => setTimeout(r, 150));
-    expect(logged(logFile).map((l) => l.method)).not.toContain("thread/resume");
-  });
-
-  it("cancelled during its check before the resume, doesn't resume", async () => {
-    const logFile = newLog();
-    const runner = await makeRunner("binding-log", { FAKE_LOG: logFile });
-    const { threadId } = await runner.startThread(readOnlySettings);
-    await runner.runTurn(threadId, "a");
-    await vi.waitFor(() => expect(logged(logFile).map((l) => l.method)).toContain("thread/unsubscribe"), { timeout: 2000 });
-    const cancel = new AbortController();
-
-    const call = runner.runTurn(threadId, "never sent", { signal: cancel.signal, beforeResume: async () => cancel.abort() });
 
     await expect(call).rejects.toThrow("cancelled by the caller");
     await new Promise((r) => setTimeout(r, 150));
@@ -231,7 +217,7 @@ describe("a cancelled turn", () => {
     expect(prompts(logFile)).toEqual(["a"]);
   });
 
-  it("cancelled during the resume retry delay, runs no second check and no second resume", async () => {
+  it("cancelled during the resume retry delay, runs no turn check and no second resume", async () => {
     const logFile = newLog();
     const client = tracked("binding-log", { FAKE_LOG: logFile, FAKE_RESUME_FAILS: "1" });
     await client.initialize();
@@ -243,16 +229,17 @@ describe("a cancelled turn", () => {
     const request = client.request.bind(client);
     vi.spyOn(client, "request").mockImplementation((method, params, onSettled) => {
       const sent = request(method, params, onSettled);
-      // the cancel lands as the first resume fails
-      if (method === "thread/resume") void sent.catch(() => cancel.abort());
+      // the cancel lands after the first resume failure, during the retry delay
+      if (method === "thread/resume") void sent.catch(() => setTimeout(() => cancel.abort(), 0));
       return sent;
     });
-    const beforeResume = vi.fn(async () => {});
+    const beforeStart = vi.fn(async () => {});
 
-    await expect(runner.runTurn(threadId, "never sent", { signal: cancel.signal, beforeResume })).rejects.toThrow("cancelled by the caller");
+    await expect(runner.runTurn(threadId, "never sent", { signal: cancel.signal, beforeStart })).rejects.toThrow("cancelled by the caller");
 
-    expect(beforeResume).toHaveBeenCalledTimes(1);
+    expect(beforeStart).not.toHaveBeenCalled();
     expect(logged(logFile).filter((l) => l.method === "thread/resume")).toHaveLength(1);
+    expect(prompts(logFile)).toEqual(["a"]);
   });
 
   it("an effort lookup cancelled during its thread/read sends no model/list", async () => {
@@ -676,10 +663,10 @@ describe("thread/resume settings and beforeStart", () => {
     await expect(
       runner.runTurn(threadId, "never sent", {
         beforeStart: async () => {
-          throw new Error("revoked");
+          throw new Error("pre-turn check failed");
         },
       }),
-    ).rejects.toThrow("revoked");
+    ).rejects.toThrow("pre-turn check failed");
 
     expect(logged(logFile).filter((l) => l.method === "turn/start")).toHaveLength(0);
     // and the thread's queue is not stuck behind the failed call
@@ -723,7 +710,6 @@ describe("thread release", () => {
     approvalPolicy: "on-request",
     sandbox: "workspace-write",
     model: "mA",
-    config: { mcp_servers: { claude: { command: "c" } } },
   };
   // what a resume sends: every held setting but the model
   const { model: _model, ...resumeSettings } = settings;
@@ -795,63 +781,17 @@ describe("thread release", () => {
     await runner.runTurn(threadId, "a");
     await untilUnsubscribed(logFile, threadId);
     const refuse = async (): Promise<void> => {
-      throw new Error("revoked");
+      throw new Error("pre-turn check failed");
     };
 
     const refused = runner.runTurn(threadId, "never sent", { beforeStart: refuse });
     const next = runner.runTurn(threadId, "b");
-    await expect(refused).rejects.toThrow("revoked");
+    await expect(refused).rejects.toThrow("pre-turn check failed");
     expect((await next).text).toBe("b");
     await untilUnsubscribed(logFile, threadId, 2);
     await settle();
 
     expect(methods(logFile).slice(2)).toEqual(["thread/unsubscribe", "thread/resume", "turn/start", "thread/unsubscribe"]);
-  });
-
-  it("beforeResume runs before each resume attempt, retry included", async () => {
-    const { runner, logFile } = await releaseRunner({ FAKE_RESUME_FAILS: "1" });
-    const { threadId } = await runner.startThread(settings);
-    await runner.runTurn(threadId, "a");
-    await untilUnsubscribed(logFile, threadId);
-    const resumesSeen: number[] = [];
-
-    await runner.runTurn(threadId, "b", {
-      beforeResume: async () => {
-        resumesSeen.push(logged(logFile).filter((l) => l.method === "thread/resume").length);
-      },
-    });
-
-    expect(resumesSeen).toEqual([0, 1]);
-  });
-
-  it("beforeResume isn't called for a turn on a thread the runner holds loaded", async () => {
-    const { runner } = await releaseRunner();
-    const { threadId } = await runner.startThread(settings);
-    let calls = 0;
-
-    await runner.runTurn(threadId, "a", { beforeResume: async () => void (calls += 1) });
-
-    expect(calls).toBe(0);
-  });
-
-  it("a throw from beforeResume ends the call without resuming the thread or starting a turn", async () => {
-    const { runner, logFile } = await releaseRunner();
-    const { threadId } = await runner.startThread(settings);
-    await runner.runTurn(threadId, "a");
-    await untilUnsubscribed(logFile, threadId);
-    let checks = 0;
-    const refuse = async (): Promise<void> => {
-      checks += 1;
-      throw new Error("revoked");
-    };
-
-    await expect(runner.runTurn(threadId, "b", { beforeResume: refuse })).rejects.toThrow("revoked");
-    await settle();
-
-    // a refusal isn't a failed resume, so it isn't retried; and the thread, never loaded again,
-    // isn't released twice
-    expect(checks).toBe(1);
-    expect(methods(logFile)).toEqual(["thread/start", "turn/start", "thread/unsubscribe"]);
   });
 
   it("supportedEfforts checks the model the runner holds for the thread, which is what a resume applies", async () => {
@@ -939,10 +879,10 @@ describe("thread release", () => {
     const { runner, logFile } = await releaseRunner();
     const { threadId } = await runner.startThread(settings);
     const refuse = async (): Promise<void> => {
-      throw new Error("revoked");
+      throw new Error("pre-turn check failed");
     };
 
-    await expect(runner.runTurn(threadId, "never sent", { beforeStart: refuse })).rejects.toThrow("revoked");
+    await expect(runner.runTurn(threadId, "never sent", { beforeStart: refuse })).rejects.toThrow("pre-turn check failed");
     await settle();
     expect(methods(logFile)).toEqual(["thread/start"]);
 
@@ -955,10 +895,10 @@ describe("thread release", () => {
     const { runner, logFile } = await releaseRunner();
     await runner.ensureThread("old", settings);
     const refuse = async (): Promise<void> => {
-      throw new Error("revoked");
+      throw new Error("pre-turn check failed");
     };
 
-    await expect(runner.runTurn("old", "never sent", { beforeStart: refuse })).rejects.toThrow("revoked");
+    await expect(runner.runTurn("old", "never sent", { beforeStart: refuse })).rejects.toThrow("pre-turn check failed");
     await untilUnsubscribed(logFile, "old");
   });
 

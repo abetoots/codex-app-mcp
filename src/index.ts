@@ -11,7 +11,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { AppServerClient, type AppServerClientOptions } from "./app-server-client.js";
 import { TurnRunner, type RunTurnOptions, type StartThreadOptions, type ThreadSettings } from "./turn-runner.js";
 import { createCodexTool, createCodexReplyTool, type TurnRunnerLike } from "./tools.js";
-import { GrantClient, defaultCheckerPath } from "./grant-client.js";
+import { startedByLeg } from "./leg-depth.js";
 import { BindingStore, defaultBindingDir } from "./thread-binding.js";
 
 export interface LazyTurnRunnerOptions {
@@ -142,12 +142,13 @@ export async function main(): Promise<void> {
 
   const server = new McpServer({ name: "codex-app-mcp", version: readOwnVersion() });
 
-  const deps = { bindings: new BindingStore(defaultBindingDir()), grants: new GrantClient(defaultCheckerPath()) };
+  const deps = { bindings: new BindingStore(defaultBindingDir()) };
+  const isLeg = startedByLeg();
 
-  const codexTool = createCodexTool(lazyTurnRunner, deps);
+  const codexTool = createCodexTool(lazyTurnRunner, deps, isLeg);
   server.registerTool(codexTool.name, { description: codexTool.description, inputSchema: codexTool.inputSchema }, codexTool.handler);
 
-  const codexReplyTool = createCodexReplyTool(lazyTurnRunner, deps);
+  const codexReplyTool = createCodexReplyTool(lazyTurnRunner, deps, isLeg);
   server.registerTool(
     codexReplyTool.name,
     { description: codexReplyTool.description, inputSchema: codexReplyTool.inputSchema },

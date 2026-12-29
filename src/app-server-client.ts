@@ -93,8 +93,7 @@ export class AppServerClient {
   constructor(options: AppServerClientOptions = {}) {
     const command = options.command ?? process.env.CODEX_BIN ?? "codex";
     const args = options.args ?? DEFAULT_ARGS;
-    const env = { ...(options.env ?? process.env) };
-    delete env.AI_DELEGATION_TICKET;
+    const env = { ...(options.env ?? process.env), AI_LEG_DEPTH: "1" };
 
     this.child = spawn(command, args, {
       cwd: options.cwd,

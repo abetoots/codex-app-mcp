@@ -1,5 +1,4 @@
-// the on-disk record that ties a Codex thread to the project, grant and settings it was started
-// with, so codex-reply can resume it after a process restart without trusting the caller.
+// the on-disk settings codex-reply needs to resume a thread after a process restart.
 // knows nothing about MCP or app-server -- src/tools.ts owns when to save and load.
 import { createHash, randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -12,15 +11,9 @@ export interface ThreadBinding {
   schema: 1;
   threadId: string;
   cwd: string;
-  project: string | null;
-  grantId: string | null;
-  grantRevision: number | null;
-  expiresAt: string | null;
-  effectiveHash: string;
   approvalPolicy: ThreadSettings["approvalPolicy"];
   sandbox: ThreadSettings["sandbox"];
   model?: string;
-  ticketId?: string;
   createdAt: string;
 }
 
@@ -39,8 +32,6 @@ export function defaultBindingDir(env: NodeJS.ProcessEnv = process.env): string 
   return env.CODEX_MCP_STATE_DIR ?? join(homedir(), ".local", "state", "codex-app-mcp", "bindings");
 }
 
-const isStringOrNull = (v: unknown): boolean => v === null || typeof v === "string";
-const isIntOrNull = (v: unknown): boolean => v === null || (typeof v === "number" && Number.isInteger(v));
 // the values codex app-server accepts, as stored (on-failure is mapped to on-request before saving)
 const APPROVAL_POLICIES: readonly unknown[] = ["untrusted", "on-request", "never"];
 const SANDBOXES: readonly unknown[] = ["read-only", "workspace-write", "danger-full-access"];
@@ -48,22 +39,25 @@ const SANDBOXES: readonly unknown[] = ["read-only", "workspace-write", "danger-f
 function validate(threadId: string, value: unknown): ThreadBinding {
   const b = value as Partial<Record<keyof ThreadBinding, unknown>> | null;
   if (typeof b !== "object" || b === null || b.schema !== 1) throw new BindingUnreadable(threadId, "wrong schema");
-  const ok =
-    b.threadId === threadId &&
-    typeof b.cwd === "string" &&
-    isAbsolute(b.cwd) &&
-    isStringOrNull(b.project) &&
-    isStringOrNull(b.grantId) &&
-    isIntOrNull(b.grantRevision) &&
-    isStringOrNull(b.expiresAt) &&
-    typeof b.effectiveHash === "string" &&
-    APPROVAL_POLICIES.includes(b.approvalPolicy) &&
-    SANDBOXES.includes(b.sandbox) &&
-    (b.model === undefined || typeof b.model === "string") &&
-    (b.ticketId === undefined || (typeof b.ticketId === "string" && /^[0-9a-f]{32}$/.test(b.ticketId))) &&
-    typeof b.createdAt === "string";
-  if (!ok) throw new BindingUnreadable(threadId, "missing or mistyped fields");
-  return b as unknown as ThreadBinding;
+  const { cwd, approvalPolicy, sandbox, model, createdAt } = b;
+  if (
+    b.threadId !== threadId ||
+    typeof cwd !== "string" ||
+    !isAbsolute(cwd) ||
+    !APPROVAL_POLICIES.includes(approvalPolicy) ||
+    !SANDBOXES.includes(sandbox) ||
+    (model !== undefined && typeof model !== "string") ||
+    typeof createdAt !== "string"
+  ) throw new BindingUnreadable(threadId, "missing or mistyped fields");
+  return {
+    schema: 1,
+    threadId,
+    cwd,
+    approvalPolicy: approvalPolicy as ThreadBinding["approvalPolicy"],
+    sandbox: sandbox as ThreadBinding["sandbox"],
+    ...(model !== undefined ? { model } : {}),
+    createdAt,
+  };
 }
 
 export class BindingStore {

@@ -1,11 +1,6 @@
-// thread bindings end to end: the binding store, the grant client, and the codex / codex-reply
-// tools over a real TurnRunner + tests/fake-app-server.mjs ("binding-log" scenario) and a fake
-// grant checker (tests/fake-grant-check.mjs). "restart" means a brand new AppServerClient,
-// TurnRunner and tool objects over the same on-disk store; the one test that kills a real
-// server process spawns the built dist/index.js.
-import { copyFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+// thread bindings end to end, with a real TurnRunner and a fake app-server.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,71 +10,36 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { AppServerClient } from "../src/app-server-client.js";
-import { GrantClient, fromWire, toWire, type GrantRequest } from "../src/grant-client.js";
+import { startedByLeg } from "../src/leg-depth.js";
 import { BindingStore, BindingUnreadable, type ThreadBinding } from "../src/thread-binding.js";
 import { createCodexReplyTool, createCodexTool } from "../src/tools.js";
 import { TurnRunner } from "../src/turn-runner.js";
 
 const fakeServerPath = fileURLToPath(new URL("./fake-app-server.mjs", import.meta.url));
-const fakeCheckerSource = fileURLToPath(new URL("./fake-grant-check.mjs", import.meta.url));
-const fakeTicketSource = fileURLToPath(new URL("./fake-ticket-helper.mjs", import.meta.url));
 const distEntry = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+const underLeg = startedByLeg();
+if (underLeg) console.warn("Skipping the MCP process restart test because this run was started by a leg (AI_LEG_DEPTH is set).");
 
 interface Env {
   dir: string;
   cwd: string;
   stateDir: string;
-  checker: string;
   logFile: string;
-  requestsLog: string;
   store: BindingStore;
-  grants: GrantClient;
 }
 
-function wireDecision(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    allowed: true,
-    reason: "standing-scope",
-    project: "p1",
-    grant_revision: null,
-    expires_at: null,
-    roots: ["/r"],
-    effective_hash: "h1",
-    ...over,
-  };
-}
-
-function granted(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return wireDecision({ reason: "granted", grant_revision: 1, expires_at: "2099-01-01T00:00:00Z", ...over });
-}
-
-function denied(reason: string): Record<string, unknown> {
-  return wireDecision({ allowed: false, reason });
-}
-
-function makeEnv(fixture: Record<string, unknown> = { decision: wireDecision() }): Env {
+function makeEnv(): Env {
   const dir = mkdtempSync(join(tmpdir(), "binding-test-"));
   const cwd = join(dir, "proj");
   mkdirSync(cwd);
-  const checker = join(dir, "grant-check.mjs");
-  copyFileSync(fakeCheckerSource, checker);
-  chmodSync(checker, 0o755);
-  writeFileSync(join(dir, "fixture.json"), JSON.stringify(fixture));
   const stateDir = join(dir, "bindings");
   return {
     dir,
     cwd: realpathSync(cwd),
     stateDir,
-    checker,
     logFile: join(dir, "app-server.log"),
-    requestsLog: join(dir, "requests.log"),
     store: new BindingStore(stateDir),
-    grants: new GrantClient(checker),
   };
-}
-
-function setFixture(env: Env, fixture: Record<string, unknown>): void {
-  writeFileSync(join(env.dir, "fixture.json"), JSON.stringify(fixture));
 }
 
 function lines(path: string): Array<Record<string, any>> {
@@ -105,7 +65,6 @@ afterEach(async () => {
   for (const c of clients.splice(0)) c.close();
   for (const c of mcpClients.splice(0)) await c.close();
   vi.restoreAllMocks();
-  vi.unstubAllEnvs();
 });
 
 // a fresh app-server child + runner + tools over env's store: calling it again is a "restart"
@@ -119,7 +78,7 @@ async function boot(env: Env, bindings: BindingStore = new BindingStore(env.stat
   await client.initialize();
   const runner = new TurnRunner(client);
   // a fresh store each boot, so nothing but the files on disk survives a restart
-  const deps = { bindings, grants: env.grants };
+  const deps = { bindings };
   return { runner, codex: createCodexTool(runner, deps), reply: createCodexReplyTool(runner, deps) };
 }
 
@@ -131,7 +90,6 @@ const codexInput = {
   effort: undefined,
   profile: undefined,
   cwd: undefined,
-  grant: undefined,
   "approval-policy": "never" as const,
   sandbox: "read-only" as const,
   config: undefined,
@@ -151,171 +109,11 @@ const replyInput = {
 
 const textOf = (r: { content: Array<{ type: string; text?: string }> }): string => r.content.map((c) => c.text ?? "").join("\n");
 
-describe("delegation tickets", () => {
-  it("issues distinct tickets bound to each thread and restores their configs after restart", async () => {
-    const grantExpiry = new Date(Date.now() + 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
-    const env = makeEnv({ decision: granted({ expires_at: grantExpiry }) });
-    const helper = join(env.dir, "ticket-helper.mjs");
-    copyFileSync(fakeTicketSource, helper);
-    chmodSync(helper, 0o755);
-    vi.stubEnv("AI_DELEGATION_TICKET_HELPER", helper);
-    vi.stubEnv("CLAUDE_DELEGATE_MCP_BIN", "/delegate/index.js");
-    const { codex } = await boot(env);
-    const first = await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-    const second = await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-    expect(first.isError).toBeFalsy();
-    expect(second.isError).toBeFalsy();
-    const starts = calls(env, "thread/start");
-    const entry = { command: "node", args: ["/delegate/index.js"], env: { AI_DELEGATION_TICKET: expect.stringMatching(/^[0-9a-f]{32}$/) }, default_tools_approval_mode: "approve", tool_timeout_sec: 1860 };
-    expect(starts[0].params.config.mcp_servers.claude).toEqual(entry);
-    const ticketId = starts[0].params.config.mcp_servers.claude.env.AI_DELEGATION_TICKET;
-    expect(starts[1].params.config.mcp_servers.claude.env.AI_DELEGATION_TICKET).not.toBe(ticketId);
-    const requests = lines(join(env.dir, "tickets.log"));
-    expect(requests).toHaveLength(2);
-    expect(requests[0]).toEqual({ parent_harness: "codex", dispatch_id: expect.any(String), cwd: env.cwd, add_dirs: [], project: "p1", grant_id: "g1", revision: 1, effective_hash: "h1", expires_at: grantExpiry });
-    expect(requests[1].dispatch_id).not.toBe(requests[0].dispatch_id);
-    const restarted = await boot(env);
-    expect((await restarted.reply.handler({ ...replyInput, threadId: "t1" }, extra)).isError).toBeFalsy();
-    expect(calls(env, "thread/resume")[0].params.config.mcp_servers.claude).toEqual({ ...entry, env: { AI_DELEGATION_TICKET: ticketId } });
-    expect(lines(join(env.dir, "tickets.log"))).toHaveLength(2);
-  });
-
-  it("does not issue a ticket when the grant is refused", async () => {
-    const env = makeEnv({ decision: denied("revoked") });
-    const helper = join(env.dir, "ticket-helper.mjs");
-    copyFileSync(fakeTicketSource, helper);
-    chmodSync(helper, 0o755);
-    vi.stubEnv("AI_DELEGATION_TICKET_HELPER", helper);
-    const { codex } = await boot(env);
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-    expect(lines(join(env.dir, "tickets.log"))).toEqual([]);
-    expect(result.isError).toBe(true);
-    expect(calls(env, "thread/start")).toHaveLength(0);
-  });
-
-  it("issues no ticket and starts no thread for a call cancelled during its grant check", async () => {
-    const env = makeEnv();
-    const helper = join(env.dir, "ticket-helper.mjs");
-    copyFileSync(fakeTicketSource, helper);
-    chmodSync(helper, 0o755);
-    vi.stubEnv("AI_DELEGATION_TICKET_HELPER", helper);
-    const cancel = new AbortController();
-    const check = env.grants.check.bind(env.grants);
-    vi.spyOn(env.grants, "check").mockImplementation(async (request) => {
-      cancel.abort();
-      return check(request);
-    });
-    const { codex } = await boot(env);
-
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd }, { ...extra, signal: cancel.signal });
-
-    expect(result.isError).toBe(true);
-    expect(existsSync(join(env.dir, "tickets.log")) ? lines(join(env.dir, "tickets.log")) : []).toEqual([]);
-    expect(calls(env, "thread/start")).toHaveLength(0);
-  });
-
-  it.each([
-    ["missing field", { revision: undefined }],
-    ["extra field", { extra: true }],
-    ["relative cwd", { cwd: "relative" }],
-    ["relative add_dirs", { add_dirs: ["/absolute", "relative"] }],
-    ["malformed expiry", { expires_at: "2026-11-12T12:34:56.000Z" }],
-    ["invalid expiry", { expires_at: "2026-02-30T12:34:56Z" }],
-    ["year zero", { expires_at: "0000-01-01T00:00:00Z" }],
-  ])("fake ticket helper rejects %s", (_name, changes) => {
-    const env = makeEnv();
-    const helper = join(env.dir, "ticket-helper.mjs");
-    copyFileSync(fakeTicketSource, helper);
-    const request = { parent_harness: "codex", dispatch_id: "d1", cwd: "/project", add_dirs: [], project: "p1", grant_id: "g1", revision: 1, effective_hash: "h1", expires_at: "2099-01-01T00:00:00Z", ...changes };
-    const result = spawnSync(process.execPath, [helper, "issue"], { input: JSON.stringify(request), encoding: "utf8" });
-    expect(result.status).toBe(2);
-    expect(JSON.parse(result.stdout)).toEqual({ allowed: false, reason: "bad-request" });
-  });
-
-  it.each(["missing", "exit", "malformed"])("continues without delegation when the helper is %s", async (mode) => {
-    const env = makeEnv();
-    const helper = join(env.dir, "ticket-helper.mjs");
-    if (mode !== "missing") {
-      copyFileSync(fakeTicketSource, helper);
-      chmodSync(helper, 0o755);
-      writeFileSync(join(env.dir, "ticket-mode"), mode);
-    }
-    vi.stubEnv("AI_DELEGATION_TICKET_HELPER", helper);
-    const { codex } = await boot(env);
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-    expect(result.isError).toBeFalsy();
-    expect(textOf(result)).toMatch(/delegation is unavailable/i);
-    expect(calls(env, "thread/start")[0].params.config).toBeUndefined();
-    const restarted = await boot(env);
-    await restarted.reply.handler({ ...replyInput, threadId: "t1" }, extra);
-    expect(calls(env, "thread/resume")[0].params.config).toBeUndefined();
-  });
-
-  it("caps ticket expiry at eight hours when the grant has no expiry", async () => {
-    const env = makeEnv();
-    const helper = join(env.dir, "ticket-helper.mjs");
-    copyFileSync(fakeTicketSource, helper);
-    chmodSync(helper, 0o755);
-    vi.stubEnv("AI_DELEGATION_TICKET_HELPER", helper);
-    const { codex } = await boot(env);
-    const before = Date.now();
-    await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-    const after = Date.now();
-    const expiry = Date.parse(lines(join(env.dir, "tickets.log"))[0].expires_at);
-    expect(expiry).toBeGreaterThanOrEqual(before + 8 * 60 * 60 * 1000 - 1000);
-    expect(expiry).toBeLessThanOrEqual(after + 8 * 60 * 60 * 1000);
-  });
-
-  it.each([
-    ["earlier", 60 * 60 * 1000],
-    ["later", 10 * 60 * 60 * 1000],
-  ])("uses the earlier of the eight-hour deadline and a grant expiry that is %s", async (which, offset) => {
-    const grantExpiry = new Date(Date.now() + offset).toISOString().replace(/\.\d{3}Z$/, "Z");
-    const env = makeEnv({ decision: granted({ expires_at: grantExpiry }) });
-    const helper = join(env.dir, "ticket-helper.mjs");
-    copyFileSync(fakeTicketSource, helper);
-    chmodSync(helper, 0o755);
-    vi.stubEnv("AI_DELEGATION_TICKET_HELPER", helper);
-    const { codex } = await boot(env);
-    const before = Date.now();
-    await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-    const after = Date.now();
-    const issuedExpiry = lines(join(env.dir, "tickets.log"))[0].expires_at;
-    if (which === "earlier") {
-      expect(issuedExpiry).toBe(grantExpiry);
-    } else {
-      expect(Date.parse(issuedExpiry)).toBeGreaterThanOrEqual(before + 8 * 60 * 60 * 1000 - 1000);
-      expect(Date.parse(issuedExpiry)).toBeLessThanOrEqual(after + 8 * 60 * 60 * 1000);
-    }
-  });
-
-  it("refuses caller-supplied MCP server config before starting a thread", async () => {
-    const env = makeEnv();
-    const { codex } = await boot(env);
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd, config: { mcp_servers: { claude: { env: { AI_DELEGATION_TICKET: "caller" } } } } }, extra);
-    expect(result.isError).toBe(true);
-    expect(calls(env, "thread/start")).toHaveLength(0);
-  });
-
-  it("does not pass an inherited ticket to app-server", async () => {
-    const env = makeEnv();
-    vi.stubEnv("AI_DELEGATION_TICKET", "inherited");
-    const { codex } = await boot(env);
-    await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-    expect(calls(env, "test/env")[0].hasTicket).toBe(false);
-  });
-});
-
 describe("BindingStore", () => {
   const binding = (threadId: string): ThreadBinding => ({
     schema: 1,
     threadId,
     cwd: "/x",
-    project: "p1",
-    grantId: null,
-    grantRevision: null,
-    expiresAt: null,
-    effectiveHash: "h1",
     approvalPolicy: "never",
     sandbox: "read-only",
     createdAt: "2026-10-28T00:00:00Z",
@@ -346,9 +144,9 @@ describe("BindingStore", () => {
 });
 
 describe("BindingStore field validation", () => {
-  const good = {
-    schema: 1, threadId: "t1", cwd: "/x", project: "p1", grantId: "g1", grantRevision: 1, expiresAt: null,
-    effectiveHash: "h1", approvalPolicy: "never", sandbox: "read-only", model: "mA", createdAt: "2026-10-28T00:00:00Z",
+  const good: ThreadBinding = {
+    schema: 1, threadId: "t1", cwd: "/x", approvalPolicy: "never", sandbox: "read-only",
+    model: "mA", createdAt: "2026-10-28T00:00:00Z",
   };
 
   it.each<[string, Record<string, unknown>]>([
@@ -357,18 +155,12 @@ describe("BindingStore field validation", () => {
     ["sandbox typo", { sandbox: "read-onyl" }],
     ["cwd number", { cwd: 42 }],
     ["relative cwd", { cwd: "proj" }],
-    ["project number", { project: 7 }],
-    ["grantId number", { grantId: 7 }],
-    ["grantRevision string", { grantRevision: "1" }],
-    ["grantRevision fractional", { grantRevision: 1.5 }],
-    ["expiresAt number", { expiresAt: 5 }],
-    ["effectiveHash null", { effectiveHash: null }],
     ["model number", { model: 3 }],
     ["createdAt number", { createdAt: 1 }],
     ["another thread's id", { threadId: "t2" }],
   ])("a valid-json binding with %s is unreadable", async (_name, over) => {
     const env = makeEnv();
-    await env.store.save(good as unknown as ThreadBinding);
+    await env.store.save(good);
     const file = join(env.stateDir, `${createHash("sha256").update("t1").digest("hex")}.json`);
     writeFileSync(file, JSON.stringify({ ...good, ...over }));
     await expect(env.store.load("t1")).rejects.toBeInstanceOf(BindingUnreadable);
@@ -391,100 +183,27 @@ describe("BindingStore field validation", () => {
   });
 });
 
-describe("GrantClient", () => {
-  const req: GrantRequest = {
-    phase: "resume",
-    harness: "codex",
-    cwd: "/x",
-    addDirs: [],
-    grantId: "g1",
-    revision: 3,
-    boundProject: "p1",
-  };
-
-  it("sends the snake_case wire request and parses the camelCase decision", async () => {
-    const env = makeEnv({ decision: granted() });
-    const decision = await env.grants.check(req);
-
-    expect(lines(env.requestsLog)).toEqual([
-      { phase: "resume", harness: "codex", cwd: "/x", add_dirs: [], grant_id: "g1", revision: 3, bound_project: "p1" },
-    ]);
-    expect(decision).toEqual({
-      allowed: true,
-      reason: "granted",
-      project: "p1",
-      grantRevision: 1,
-      expiresAt: "2099-01-01T00:00:00Z",
-      roots: ["/r"],
-      effectiveHash: "h1",
-    });
-    expect(toWire(req).bound_project).toBe("p1");
-    expect(fromWire(denied("revoked")).allowed).toBe(false);
-  });
-
-  it("returns a denial (exit 2) as a decision, and rejects when the checker is unreadable (exit 3) or missing", async () => {
-    const env = makeEnv({ decision: denied("revoked") });
-    expect((await env.grants.check(req)).reason).toBe("revoked");
-
-    setFixture(env, { exit: 3 });
-    await expect(env.grants.check(req)).rejects.toThrow(/exited 3.*unscoped test server.*run bin\/plan to see why/);
-    await expect(new GrantClient(join(env.dir, "absent")).check(req)).rejects.toThrow();
-  });
-});
-
-describe("GrantClient contract", () => {
-  const req: GrantRequest = { phase: "start", harness: "codex", cwd: "/x", addDirs: [], grantId: null, revision: null, boundProject: null };
-
-  it("exit 2 with allowed:true is a denial, not an allow", async () => {
-    const env = makeEnv({ decision: wireDecision(), exitWith: 2 });
-    const decision = await env.grants.check(req).catch(() => undefined);
-    expect(decision?.allowed ?? false).toBe(false);
-  });
-
-  it("a checker that cannot run, or exits 1, rejects and never allows", async () => {
-    const env = makeEnv({ decision: wireDecision(), exitWith: 1 });
-    await expect(env.grants.check(req)).rejects.toThrow(/exited 1/);
-    await expect(new GrantClient(join(env.dir, "absent")).check(req)).rejects.toThrow(/could not run/);
-  });
-
-  it("malformed stdout is refused with a fixed message that never echoes the output", async () => {
-    const env = makeEnv({ rawStdout: "S3CR3T-not-json" });
-    const { codex } = await boot(env);
-    const errors = vi.spyOn(console, "error");
-
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toMatch(/grant check failed/);
-    expect(JSON.stringify([result, errors.mock.calls])).not.toContain("S3CR3T");
-    expect(calls(env, "thread/start")).toHaveLength(0);
-    await expect(env.grants.check(req)).rejects.toThrow(/unreadable output/);
-    await env.grants.check(req).catch((e: Error) => expect(e.message).not.toContain("S3CR3T"));
-  });
-});
-
 describe("codex thread binding", () => {
-  it("codex outside any project without a grant works and stores a binding", async () => {
-    const env = makeEnv({ decision: wireDecision({ reason: "no-project", project: null, effective_hash: "h0" }) });
+  it("starts with the caller's settings, sends no config, and writes a schema-1 binding", async () => {
+    const env = makeEnv();
     const { codex } = await boot(env);
 
     const result = await codex.handler({ ...codexInput, cwd: env.cwd, model: "mA", "approval-policy": "on-request" }, extra);
 
     expect(result.isError).toBeFalsy();
-    const b = await env.store.load("t1");
-    expect(b).toMatchObject({
+    const [{ params }] = calls(env, "thread/start");
+    expect(params).toMatchObject({ cwd: env.cwd, approvalPolicy: "on-request", sandbox: "read-only", model: "mA" });
+    expect(params).not.toHaveProperty("config");
+    const [file] = readdirSync(env.stateDir);
+    expect(JSON.parse(readFileSync(join(env.stateDir, file), "utf8"))).toEqual({
       schema: 1,
       threadId: "t1",
       cwd: env.cwd,
-      project: null,
-      grantId: null,
-      grantRevision: null,
-      effectiveHash: "h0",
       approvalPolicy: "on-request",
       sandbox: "read-only",
       model: "mA",
+      createdAt: expect.any(String),
     });
-    expect(lines(env.requestsLog)[0]).toMatchObject({ phase: "start", harness: "codex", cwd: env.cwd, grant_id: null });
   });
 
   it("without a cwd the thread is bound to the launch directory's real path", async () => {
@@ -496,7 +215,6 @@ describe("codex thread binding", () => {
     const launchDir = realpathSync(process.cwd());
     expect(calls(env, "thread/start")[0].params.cwd).toBe(launchDir);
     expect((await env.store.load("t1"))?.cwd).toBe(launchDir);
-    expect(lines(env.requestsLog)[0].cwd).toBe(launchDir);
   });
 
   it("two threads never overwrite each other's binding", async () => {
@@ -527,91 +245,49 @@ describe("codex thread binding", () => {
     const stderr = vi.spyOn(process.stderr, "write");
     const spies = (["log", "error", "warn", "info", "debug"] as const).map((m) => vi.spyOn(console, m));
 
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd, config: { token: "S3CR3T" } }, extra);
+    const config = { mcp_servers: { example: { env: { TOKEN: "S3CR3T" } } } };
+    const result = await codex.handler({ ...codexInput, cwd: env.cwd, config }, extra);
 
     expect(result.isError).toBe(true);
     expect(calls(env, "thread/start")).toHaveLength(0);
     expect(JSON.stringify(result)).not.toContain("S3CR3T");
-    expect(textOf(result)).toMatch(/config/);
+    expect(textOf(result)).toContain("Codex loads MCP servers only from its own configuration.");
     expect(JSON.stringify([...stderr.mock.calls, ...spies.flatMap((s) => s.mock.calls)])).not.toContain("S3CR3T");
     for (const name of readdirSync(env.dir, { recursive: true, encoding: "utf8" })) {
       const path = join(env.dir, name);
       if (statSync(path).isFile()) expect(readFileSync(path, "utf8")).not.toContain("S3CR3T");
     }
   });
-
-  it("codex is refused when the start check denies", async () => {
-    // resume is allowed on purpose: the first-turn recheck must not be what stops the call
-    const env = makeEnv({ byPhase: { start: denied("outside-roots"), resume: wireDecision() } });
-    const { codex } = await boot(env);
-
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain("outside-roots");
-    expect(calls(env, "thread/start")).toHaveLength(0);
-    expect(calls(env, "turn/start")).toHaveLength(0);
-    expect(existsSync(env.stateDir) ? readdirSync(env.stateDir) : []).toEqual([]);
-    expect(lines(env.requestsLog)).toHaveLength(1);
-  });
-});
-
-describe("codex first-turn recheck", () => {
-  it("the start check carries the caller's grant", async () => {
-    const env = makeEnv({ decision: granted() });
-    const { codex } = await boot(env);
-    await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-
-    expect(lines(env.requestsLog)[0]).toEqual({
-      phase: "start", harness: "codex", cwd: env.cwd, add_dirs: [], grant_id: "g1", revision: null, bound_project: null,
-    });
-  });
-
-  it.each([
-    ["the project mapping changed", "project-changed"],
-    ["the grant was revoked", "revoked"],
-  ])("refuses the first turn when %s between start and first turn", async (_name, reason) => {
-    const env = makeEnv({ byPhase: { start: granted(), resume: denied(reason) } });
-    const { codex } = await boot(env);
-
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain(reason);
-    expect(calls(env, "turn/start")).toHaveLength(0);
-    // the recheck is a resume check on the just-saved binding's project, grant and revision
-    expect(lines(env.requestsLog)[1]).toMatchObject({ phase: "resume", grant_id: "g1", revision: 1, bound_project: "p1", cwd: env.cwd });
-  });
-
-  it("refuses the first turn when the standing scope fingerprint changed", async () => {
-    const env = makeEnv({ sequence: [wireDecision(), wireDecision({ effective_hash: "h2" })] });
-    const { codex } = await boot(env);
-
-    const result = await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toMatch(/standing scope changed/);
-    expect(calls(env, "turn/start")).toHaveLength(0);
-  });
-
-  it("a checker that cannot run refuses codex and codex-reply", async () => {
-    const env = makeEnv();
-    await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-    setFixture(env, { exit: 3 });
-    const restarted = await boot(env);
-
-    const replied = await restarted.reply.handler({ ...replyInput, threadId: "t1" }, extra);
-    const started = await restarted.codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-
-    expect(replied.isError).toBe(true);
-    expect(textOf(replied)).toMatch(/grant check failed/);
-    expect(calls(env, "thread/resume")).toHaveLength(0);
-    expect(started.isError).toBe(true);
-    expect(calls(env, "thread/start")).toHaveLength(1);
-  });
 });
 
 describe("codex-reply thread binding", () => {
+  it.each([
+    ["valid", { grantRevision: 1, ticketId: "1".repeat(32) }],
+    ["unusable", { grantRevision: "obsolete", ticketId: "unused" }],
+  ])("resumes a schema-1 binding with %s legacy metadata and no config", async (_name, legacy) => {
+    const env = makeEnv();
+    const binding = {
+      schema: 1, threadId: "t1", cwd: env.cwd, approvalPolicy: "on-request", sandbox: "workspace-write",
+      model: "mA", createdAt: "2026-10-28T00:00:00Z",
+    };
+    mkdirSync(env.stateDir);
+    const file = join(env.stateDir, `${createHash("sha256").update("t1").digest("hex")}.json`);
+    writeFileSync(file, JSON.stringify({
+      ...binding, project: "p1", grantId: "g1", expiresAt: "2026-11-28T00:00:00Z", effectiveHash: "h1", ...legacy,
+    }));
+    const { reply } = await boot(env);
+
+    const result = await reply.handler({ ...replyInput, threadId: "t1", cwd: env.cwd, model: "mB" }, extra);
+
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toBe("again");
+    const [{ params }] = calls(env, "thread/resume");
+    expect(params).toMatchObject({ threadId: "t1", cwd: env.cwd, sandbox: "workspace-write", approvalPolicy: "on-request" });
+    expect(params).not.toHaveProperty("config");
+    expect(params).not.toHaveProperty("model");
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ ...binding, model: "mB" });
+  });
+
   it("reply with no binding after restart is refused", async () => {
     const env = makeEnv();
     const { reply } = await boot(env);
@@ -651,108 +327,6 @@ describe("codex-reply thread binding", () => {
     expect(calls(env, "turn/start")).toHaveLength(1);
   });
 
-  it.each([
-    ["reply after revoke is refused", "revoked"],
-    ["reply after expiry is refused", "expired"],
-    ["reply after the grant revision changed is refused", "revision-changed"],
-    ["reply after the project mapping changed is refused", "project-changed"],
-  ])("%s", async (_name, reason) => {
-    const env = makeEnv({ decision: granted() });
-    await (await boot(env)).codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-    setFixture(env, { byPhase: { start: granted(), resume: denied(reason) } });
-    const { reply } = await boot(env);
-
-    const result = await reply.handler({ ...replyInput, threadId: "t1" }, extra);
-
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain(reason);
-    expect(calls(env, "thread/resume")).toHaveLength(0);
-    expect(calls(env, "turn/start")).toHaveLength(1);
-    // the resume check carries the bound project, grant and revision (the first resume line is
-    // codex's own first-turn recheck)
-    expect(lines(env.requestsLog).filter((r) => r.phase === "resume")[1]).toMatchObject({
-      grant_id: "g1",
-      revision: 1,
-      bound_project: "p1",
-      cwd: env.cwd,
-    });
-  });
-
-  it("reply after the standing scope changed is refused", async () => {
-    // calls 0,1: start check and its beforeStart recheck; 2: reply handler; 3: reply beforeStart
-    const env = makeEnv({ sequence: [wireDecision(), wireDecision(), wireDecision(), wireDecision({ effective_hash: "h2" })] });
-    const { codex, reply } = await boot(env);
-    await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-
-    const result = await reply.handler({ ...replyInput, threadId: "t1" }, extra);
-
-    expect(result.isError).toBe(true);
-    expect(calls(env, "turn/start")).toHaveLength(1);
-  });
-
-  it("reply refused when the handler check already sees a different standing scope", async () => {
-    const env = makeEnv({ sequence: [wireDecision(), wireDecision(), wireDecision({ effective_hash: "h2" })] });
-    const { codex, reply } = await boot(env);
-    await codex.handler({ ...codexInput, cwd: env.cwd }, extra);
-
-    const result = await reply.handler({ ...replyInput, threadId: "t1" }, extra);
-
-    expect(result.isError).toBe(true);
-    expect(textOf(result)).toMatch(/standing scope changed/);
-    expect(calls(env, "turn/start")).toHaveLength(1);
-  });
-
-  it.each([
-    ["without a restart", false],
-    ["after a restart", true],
-  ])("revalidates after queue wait, not before it (%s)", async (_name, restart) => {
-    const env = makeEnv({ byPhase: { start: granted(), resume: granted() } });
-    const first0 = await boot(env);
-    await first0.codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-    const { reply } = restart ? await boot(env) : first0;
-
-    const first = reply.handler({ ...replyInput, threadId: "t1", prompt: "hold one" }, extra);
-    await waitFor(() => calls(env, "turn/start").length === 2, "first reply turn");
-    const second = reply.handler({ ...replyInput, threadId: "t1", prompt: "second" }, extra);
-    // start (2 checks) + first reply (3: its handler, before its resume, before its turn) +
-    // second reply's handler check. the first reply resumes either way: after a restart the
-    // thread is unknown, and without one the start's turn released it.
-    await waitFor(() => lines(env.requestsLog).length === 6, "second reply's handler check");
-    // nothing is checked while the second reply sits in the queue
-    await new Promise((r) => setTimeout(r, 300));
-    expect(lines(env.requestsLog)).toHaveLength(6);
-    setFixture(env, { byPhase: { start: granted(), resume: denied("revoked") } });
-    writeFileSync(`${env.logFile}.release`, "");
-
-    expect((await first).isError).toBeFalsy();
-    const refused = await second;
-    expect(refused.isError).toBe(true);
-    expect(textOf(refused)).toContain("revoked");
-    // the second reply found the thread loaded behind the first, so it needed no resume
-    expect(lines(env.requestsLog)).toHaveLength(7);
-    expect(calls(env, "turn/start")).toHaveLength(2);
-    expect(calls(env, "thread/resume")).toHaveLength(1);
-  });
-
-  it("a grant revoked after a reply's own check stops the resume of a released thread", async () => {
-    const env = makeEnv({ byPhase: { start: granted(), resume: granted() } });
-    const { codex, reply } = await boot(env);
-    await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-    await waitFor(() => calls(env, "thread/unsubscribe").length === 1, "the start's release");
-    // the reply's handler check is call n; deny call n + 1, the check before the resume
-    const n = lines(env.requestsLog).length;
-    const sequence: Array<Record<string, unknown> | null> = Array(n + 2).fill(null);
-    sequence[n + 1] = denied("revoked");
-    setFixture(env, { byPhase: { start: granted(), resume: granted() }, sequence });
-
-    const refused = await reply.handler({ ...replyInput, threadId: "t1", prompt: "second" }, extra);
-
-    expect(refused.isError).toBe(true);
-    expect(textOf(refused)).toContain("revoked");
-    expect(calls(env, "thread/resume")).toHaveLength(0);
-    expect(calls(env, "turn/start")).toHaveLength(1);
-  });
-
   it("after a restart, a reply's effort is checked against the model the resumed thread runs", async () => {
     const env = makeEnv();
     // no model: before the resume, thread/read reports none, so only a check after it can tell
@@ -764,25 +338,6 @@ describe("codex-reply thread binding", () => {
     expect(refused.isError).toBe(true);
     expect(textOf(refused)).toContain("turbo");
     expect(calls(env, "turn/start")).toHaveLength(1);
-  });
-
-  it("a grant revoked while a reply's effort is being looked up stops its turn", async () => {
-    const env = makeEnv();
-    const { codex, reply } = await boot(env);
-    await codex.handler({ ...codexInput, cwd: env.cwd, grant: "g1" }, extra);
-    await waitFor(() => calls(env, "thread/unsubscribe").length === 1, "the start's release");
-    writeFileSync(`${env.logFile}.hold-list`, "");
-
-    const pending = reply.handler({ ...replyInput, threadId: "t1", effort: "low" }, extra);
-    await waitFor(() => calls(env, "model/list").length === 1, "the effort lookup");
-    setFixture(env, { decision: denied("revoked") });
-    unlinkSync(`${env.logFile}.hold-list`);
-    const refused = await pending;
-
-    expect(refused.isError).toBe(true);
-    expect(textOf(refused)).toContain("revoked");
-    expect(calls(env, "turn/start")).toHaveLength(1);
-    await waitFor(() => calls(env, "thread/unsubscribe").length === 2, "the refused reply's release");
   });
 
   // the binding keeps the model for effort checks; the resume itself names none, since app-server
@@ -930,7 +485,7 @@ describe("codex-reply thread binding", () => {
     expect(resumes[resumes.length - 1].params.model).toBeUndefined();
   });
 
-  it("reply after the server is SIGKILLed mid-turn resumes from disk with the stored cwd, approval and sandbox, and no model", async () => {
+  it.skipIf(underLeg)("reply after the server is SIGKILLed mid-turn resumes from disk with the stored cwd, approval and sandbox, and no model", async () => {
     const env = makeEnv();
     const connect = async (): Promise<{ client: Client; transport: StdioClientTransport }> => {
       const client = new Client({ name: "binding-test", version: "0.0.0" });
@@ -942,7 +497,6 @@ describe("codex-reply thread binding", () => {
           CODEX_BIN: fakeServerPath,
           FAKE_SCENARIO: "binding-log",
           FAKE_LOG: env.logFile,
-          AI_GRANT_CHECK: env.checker,
           CODEX_MCP_STATE_DIR: env.stateDir,
         },
         stderr: "pipe",
