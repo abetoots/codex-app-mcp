@@ -16,7 +16,6 @@ export interface ThreadSettings {
   // effort, and a binding's model can be older than the thread's (another process switched it).
   // confirmed live on codex-cli 0.174.0 (docs/research/2026-12-07-reground/probe/resume-metadata.log)
   model?: string;
-  config?: Record<string, unknown>;
 }
 
 export interface StartThreadOptions extends ThreadSettings {
@@ -39,10 +38,6 @@ export interface RunTurnOptions {
   // so a check made before the wait can be made again after it. a throw ends the call without
   // sending turn/start.
   beforeStart?: () => Promise<void>;
-  // awaited before each thread/resume attempt this turn needs (a released thread, or one from
-  // another process), so a check made before the queue wait gates the resume too. a throw ends
-  // the call without resuming.
-  beforeResume?: () => Promise<void>;
   // the caller's cancellation: aborted before its turn starts, the call sends nothing more and
   // rejects; aborted while the turn runs, the turn is interrupted as the deadline would
   signal?: AbortSignal;
@@ -207,11 +202,10 @@ export class TurnRunner {
       model: options.model,
       baseInstructions: options.baseInstructions,
       developerInstructions: options.developerInstructions,
-      config: options.config,
     });
     const threadId = result.thread.id;
     this.knownThreadIds.add(threadId);
-    this.threadSettings.set(threadId, { cwd: options.cwd, approvalPolicy: options.approvalPolicy, sandbox: options.sandbox, model: options.model, config: options.config });
+    this.threadSettings.set(threadId, { cwd: options.cwd, approvalPolicy: options.approvalPolicy, sandbox: options.sandbox, model: options.model });
     return { threadId };
   }
 
@@ -273,16 +267,13 @@ export class TurnRunner {
     if (!this.threadSettings.has(threadId)) this.threadSettings.set(threadId, { ...settings });
   }
 
-  private async resume(threadId: string, settings: HeldSettings, before?: () => Promise<void>): Promise<void> {
-    let sent = false;
+  private async resume(threadId: string, settings: HeldSettings, signal?: AbortSignal): Promise<void> {
     const resume = async (): Promise<void> => {
-      sent = true;
       const reply = await this.client.request<{ model?: unknown }>(CLIENT_REQUESTS.threadResume, {
         threadId,
         cwd: settings.cwd,
         approvalPolicy: settings.approvalPolicy,
         sandbox: settings.sandbox,
-        config: settings.config,
         // only the reply's model is used, so don't have app-server send the whole history back
         excludeTurns: true,
       });
@@ -291,23 +282,19 @@ export class TurnRunner {
       if (typeof reply?.model === "string") settings.model = reply.model;
     };
     try {
-      // only a failed request is retried; a throw from `before` ends the call
-      await before?.();
       try {
         await resume();
       } catch (err) {
         if (!this.released.has(threadId) || err instanceof AppServerExited) throw err;
         await new Promise((resolve) => setTimeout(resolve, this.resumeRetryMs));
-        await before?.();
+        if (signal?.aborted) throw new Error("cancelled by the caller");
         await resume();
       }
     } catch (err) {
       // app-server can subscribe this connection before a resume fails; the unsubscribe can
       // start an unload, so a later resume of this thread gets the retry, like any release
-      if (sent) {
-        this.released.add(threadId);
-        this.unsubscribe(threadId);
-      }
+      this.released.add(threadId);
+      this.unsubscribe(threadId);
       throw err;
     }
     this.knownThreadIds.add(threadId);
@@ -400,11 +387,7 @@ export class TurnRunner {
     ensureLive();
     const held = this.threadSettings.get(threadId);
     if (held !== undefined && !this.knownThreadIds.has(threadId)) {
-      await this.resume(threadId, held, async () => {
-        ensureLive();
-        await options.beforeResume?.();
-        ensureLive();
-      });
+      await this.resume(threadId, held, options.signal);
       ensureLive();
     }
     await options.beforeStart?.();

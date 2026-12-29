@@ -13,9 +13,7 @@ const fakeServerPath = fileURLToPath(new URL("./fake-app-server.mjs", import.met
 
 const clients: AppServerClient[] = [];
 
-// binding deps for tests that are not about bindings: a real store in a temp dir, and a grant
-// checker that allows everything with a fixed standing hash. the reply tool refuses a thread
-// with no binding, so the thread ids a test replies to are seeded.
+// seed a real store for the thread ids the reply tests use
 async function deps(...seededThreads: string[]): Promise<BindingDeps> {
   const bindings = new BindingStore(join(mkdtempSync(join(tmpdir(), "tools-test-")), "bindings"));
   for (const threadId of seededThreads) {
@@ -23,26 +21,12 @@ async function deps(...seededThreads: string[]): Promise<BindingDeps> {
       schema: 1,
       threadId,
       cwd: "/tmp/x",
-      project: null,
-      grantId: null,
-      grantRevision: null,
-      expiresAt: null,
-      effectiveHash: "h0",
       approvalPolicy: "never",
       sandbox: "read-only",
       createdAt: "2026-10-28T00:00:00Z",
     });
   }
-  const decision = {
-    allowed: true,
-    reason: "no-project",
-    project: null,
-    grantRevision: null,
-    expiresAt: null,
-    roots: [],
-    effectiveHash: "h0",
-  };
-  return { bindings, grants: { check: async () => decision } };
+  return { bindings };
 }
 const REPLY_THREADS = ["old-thread", "legacy-thread", "never-seen-before", "old"];
 
@@ -97,7 +81,6 @@ const defaultCodexInput = {
   model: undefined,
   profile: undefined,
   cwd: undefined,
-  grant: undefined,
   "approval-policy": "never" as const,
   sandbox: "read-only" as const,
   config: undefined,
@@ -109,14 +92,14 @@ const defaultCodexInput = {
 };
 
 describe("codex tool", () => {
-  it("returns the answer and delegation-unavailable note with default settings", async () => {
+  it("returns the answer with default settings", async () => {
     const runner = await makeRunner("happy");
     const tool = createCodexTool(runner, await deps());
 
     const result = await tool.handler(defaultCodexInput, asExtra(fakeExtra()));
 
     expect(result.isError).toBeFalsy();
-    expect(result.content).toEqual([{ type: "text", text: "Delegation is unavailable for this thread.\n\npong" }]);
+    expect(result.content).toEqual([{ type: "text", text: "pong" }]);
     expect(result.structuredContent).toMatchObject({
       threadId: "t1",
       turnId: "u1",
@@ -523,19 +506,15 @@ describe("codex-reply tool", () => {
     expect(typeof (result.structuredContent as { errorText?: unknown }).errorText).toBe("string");
   });
 
-  it.each(["binding load", "grant check"])("a call cancelled during its %s goes no further", async (step) => {
+  it("a call cancelled during its binding load goes no further", async () => {
     const runner = await makeRunner("resume-then-turn");
     const d = await deps(...REPLY_THREADS);
     const cancel = new AbortController();
     const load = d.bindings.load.bind(d.bindings);
-    const check = d.grants.check.bind(d.grants);
     vi.spyOn(d.bindings, "load").mockImplementation(async (id) => {
-      if (step === "binding load") cancel.abort();
-      return load(id);
-    });
-    const checkSpy = vi.spyOn(d.grants, "check").mockImplementation(async (request) => {
-      if (step === "grant check") cancel.abort();
-      return check(request);
+      const binding = await load(id);
+      cancel.abort();
+      return binding;
     });
     const ensureThread = vi.spyOn(runner, "ensureThread");
     const tool = createCodexReplyTool(runner, d);
@@ -544,30 +523,27 @@ describe("codex-reply tool", () => {
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ errorText: "cancelled by the caller" });
-    expect(checkSpy).toHaveBeenCalledTimes(step === "grant check" ? 1 : 0);
     expect(ensureThread).not.toHaveBeenCalled();
   });
 
-  it("a call cancelled during its effort check runs no grant check after it, and sends no turn", async () => {
-    const runner = await makeRunner("resume-then-turn");
+  it("a call cancelled during its effort check sends no turn", async () => {
+    const log = join(mkdtempSync(join(tmpdir(), "tools-cancel-")), "app-server.log");
+    const runner = await makeRunner("binding-log", { FAKE_LOG: log });
     const d = await deps(...REPLY_THREADS);
     const cancel = new AbortController();
-    const check = vi.spyOn(d.grants, "check");
-    let checksAtCancel = -1;
     vi.spyOn(runner, "supportedEfforts").mockImplementation(async () => {
       cancel.abort();
-      checksAtCancel = check.mock.calls.length;
       return { model: "m1", efforts: ["low"] };
     });
-    const runTurn = vi.spyOn(runner, "runTurn");
     const tool = createCodexReplyTool(runner, d);
 
     const result = await tool.handler({ ...defaultReplyInput, threadId: "old-thread", effort: "low" }, asExtra({ ...fakeExtra(), signal: cancel.signal }));
 
     expect(result.isError).toBe(true);
-    expect(checksAtCancel).toBeGreaterThan(0);
-    expect(check).toHaveBeenCalledTimes(checksAtCancel);
-    expect((await runTurn.mock.results[0].value.catch((e: Error) => e.message))).toBe("cancelled by the caller");
+    expect(result.structuredContent).toMatchObject({ errorText: "cancelled by the caller" });
+    const methods = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line).method);
+    expect(methods).toContain("thread/resume");
+    expect(methods).not.toContain("turn/start");
   });
 
   it("passes the call's abort signal to the effort lookup", async () => {
@@ -581,10 +557,10 @@ describe("codex-reply tool", () => {
     expect(supportedEfforts.mock.calls[0][1]).toBe(cancel.signal);
   });
 
-  it("a call already cancelled checks no grant and touches no thread", async () => {
+  it("a call already cancelled loads no binding and touches no thread", async () => {
     const runner = await makeRunner("resume-then-turn");
     const d = await deps(...REPLY_THREADS);
-    const check = vi.spyOn(d.grants, "check");
+    const load = vi.spyOn(d.bindings, "load");
     const ensureThread = vi.spyOn(runner, "ensureThread");
     const tool = createCodexReplyTool(runner, d);
     const cancel = new AbortController();
@@ -594,7 +570,7 @@ describe("codex-reply tool", () => {
 
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({ threadId: "old-thread", errorText: "cancelled by the caller" });
-    expect(check).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
     expect(ensureThread).not.toHaveBeenCalled();
   });
 

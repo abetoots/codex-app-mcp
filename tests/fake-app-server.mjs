@@ -500,7 +500,7 @@ const scenarios = {
     };
     let resumeFailures = Number(process.env.FAKE_RESUME_FAILS ?? 0);
     const loaded = new Set();
-    appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: "test/env", hasTicket: "AI_DELEGATION_TICKET" in process.env })}\n`);
+    appendFileSync(process.env.FAKE_LOG, `${JSON.stringify({ method: "test/env", AI_LEG_DEPTH: process.env.AI_LEG_DEPTH })}\n`);
     const init = await expect("initialize");
     replyResult(init, initializeResult);
     await expect("initialized");
